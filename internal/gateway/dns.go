@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -58,6 +59,9 @@ type resolver struct {
 	nameservers []string
 	client      *dns.Client
 	lookup      func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	// Until when (Unix nanoseconds) questions through the exit skip UDP
+	// (exit.go).
+	udpDown atomic.Int64
 }
 
 func newResolver(g *Gateway) (*resolver, error) {

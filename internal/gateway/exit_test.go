@@ -325,3 +325,35 @@ func TestNoExitNoDNS(t *testing.T) {
 		t.Fatalf("answer without the exit: %v", m)
 	}
 }
+
+// A proxy that takes UDP ASSOCIATE and relays nothing: the first question
+// waits for UDP, the next ones go straight to TCP.
+func TestDNSSkipsUDPThatGotNoAnswer(t *testing.T) {
+	upstream := dnsServer(t, "site.example.", "93.184.216.40")
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	srv := sockstest.Start(t)
+	srv.Map = func(proto string, _ netip.AddrPort) string {
+		if proto == "udp" {
+			return silent.LocalAddr().String()
+		}
+		return upstream
+	}
+	h := withExit(t, allowAll, srv, func(c *config.Config) {
+		c.DNSUpstream = []string{"9.9.9.9:53"}
+	})
+	h.gw.dns.client.Timeout = 300 * time.Millisecond
+	for range 2 {
+		m := h.ask("site.example.", dns.TypeA)
+		if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "93.184.216.40" {
+			t.Fatalf("answer: %v", m)
+		}
+	}
+	want := []string{"udp 9.9.9.9:53", "tcp 9.9.9.9:53", "tcp 9.9.9.9:53"}
+	if seen := srv.Seen(); !slices.Equal(seen, want) {
+		t.Fatalf("the proxy saw %v, want %v", seen, want)
+	}
+}

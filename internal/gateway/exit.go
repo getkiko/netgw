@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
@@ -86,6 +87,12 @@ func (g *Gateway) exitFailed(err error, proto policy.Proto, dst netip.Addr, port
 	log.Warnf("exit %s: %v", g.exit, err)
 }
 
+// udpDownFor is how long questions go straight to TCP after the exit
+// carried one over TCP that it gave no answer to over UDP: many proxies
+// take UDP ASSOCIATE and relay nothing, and each question would wait for
+// the UDP timeout first.
+const udpDownFor = 5 * time.Minute
+
 // exchangeViaExit asks name server ns through the exit: over UDP, and
 // over TCP when the answer was cut short or UDP got none.
 func (r *resolver) exchangeViaExit(req *dns.Msg, ns string) (*dns.Msg, error) {
@@ -93,34 +100,46 @@ func (r *resolver) exchangeViaExit(req *dns.Msg, ns string) (*dns.Msg, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
-	defer cancel()
 	var resp *dns.Msg
-	u, err := r.g.exit.DialUDP(ctx, dst)
-	if err == nil {
-		resp, _, err = r.client.ExchangeWithConn(req, &dns.Conn{Conn: u, UDPSize: udpSize(req)})
-		u.Close()
-	}
-	if err == nil && resp != nil && !resp.Truncated {
-		return resp, nil
-	}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), r.client.Timeout)
-	defer cancel2()
-	c, terr := r.g.exit.Dial(ctx2, dst)
-	if terr != nil {
-		r.g.exitFailed(terr, policy.TCP, dst.Addr(), dst.Port())
-		// A cut answer is still an answer: the guest asks again over TCP.
-		if err == nil && resp != nil {
+	tryUDP := time.Now().UnixNano() >= r.udpDown.Load()
+	if tryUDP {
+		ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
+		u, uerr := r.g.exit.DialUDP(ctx, dst)
+		cancel()
+		if uerr == nil {
+			resp, _, uerr = r.client.ExchangeWithConn(req, &dns.Conn{Conn: u, UDPSize: udpSize(req)})
+			u.Close()
+		}
+		if uerr != nil {
+			resp = nil
+		} else if resp != nil && !resp.Truncated {
 			return resp, nil
 		}
-		return nil, terr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
+	defer cancel()
+	c, err := r.g.exit.Dial(ctx, dst)
+	if err != nil {
+		r.g.exitFailed(err, policy.TCP, dst.Addr(), dst.Port())
+		// A cut answer is still an answer: the guest asks again over TCP.
+		if resp != nil {
+			return resp, nil
+		}
+		return nil, err
 	}
 	defer c.Close()
-	full, _, terr := (&dns.Client{Net: "tcp", Timeout: r.client.Timeout}).ExchangeWithConn(req, &dns.Conn{Conn: c})
-	if terr != nil && err == nil && resp != nil {
-		return resp, nil
+	full, _, err := (&dns.Client{Net: "tcp", Timeout: r.client.Timeout}).ExchangeWithConn(req, &dns.Conn{Conn: c})
+	if err != nil {
+		if resp != nil {
+			return resp, nil
+		}
+		return nil, err
 	}
-	return full, terr
+	if tryUDP && resp == nil {
+		// TCP answered what UDP did not.
+		r.udpDown.Store(time.Now().Add(udpDownFor).UnixNano())
+	}
+	return full, nil
 }
 
 // udpSize is the largest answer req takes over UDP.
