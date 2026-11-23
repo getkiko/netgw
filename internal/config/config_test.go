@@ -45,9 +45,27 @@ func TestBadConfigsAreRefused(t *testing.T) {
 		"listen":     strings.Replace(good, `{"vfkit":"unixgram:///r/gv.sock"}`, `{}`, 1),
 		"rules":      strings.Replace(good, `"rules":"netgw-rules.json",`, ``, 1),
 		"unknown":    strings.Replace(good, `"subnet"`, `"surprise":1,"subnet"`, 1),
+		"exit":       strings.Replace(good, `"listen"`, `"exit":"http://127.0.0.1:8080","listen"`, 1),
+		"dns_upstream": strings.Replace(good, `"listen"`,
+			`"exit":"socks5://127.0.0.1:1080","dns_upstream":["dns.example:53"],"listen"`, 1),
 	} {
 		if _, err := load(t, s); err == nil || (want != "unknown" && !strings.Contains(err.Error(), want)) {
 			t.Errorf("%s: %v", want, err)
 		}
+	}
+}
+
+func TestExit(t *testing.T) {
+	c, err := load(t, strings.Replace(good, `"listen"`, `"exit":"socks5://me:secret@127.0.0.1:1080","listen"`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Exit != "socks5://me:secret@127.0.0.1:1080" {
+		t.Errorf("exit: %q", c.Exit)
+	}
+	// A bad exit's error does not repeat its password.
+	_, err = load(t, strings.Replace(good, `"listen"`, `"exit":"socks4://me:secret@127.0.0.1:1080","listen"`, 1))
+	if err == nil || strings.Contains(err.Error(), "secret") {
+		t.Errorf("error: %v", err)
 	}
 }

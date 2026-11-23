@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 )
 
 // Config is one gateway: one virtual network for one VM.
@@ -64,6 +66,17 @@ type Config struct {
 	DNSUpstream []string `json:"dns_upstream,omitempty"`
 	// TCPConnectTimeoutSecs bounds an outbound dial (default 30).
 	TCPConnectTimeoutSecs int `json:"tcp_connect_timeout_secs,omitempty"`
+	// Exit, when set (socks5://[user:password@]host:port), is where the
+	// guest's traffic to public addresses leaves: every TCP connection
+	// and UDP flow the rules allow is made through this SOCKS5 proxy
+	// (CONNECT, UDP ASSOCIATE), and the resolver asks DNSUpstream through
+	// it (1.1.1.1 and 8.8.8.8 when none is given) instead of the host's
+	// resolver. Nothing falls back to the host's own network: when the
+	// proxy does not answer, those connections fail. What stays on its
+	// own path: the host address, the host's own addresses, private,
+	// link-local and shared (100.64.0.0/10) addresses the rules allow,
+	// the tree and the forwards.
+	Exit string `json:"exit,omitempty"`
 	// Tree, when set, carries TCP between this VM and the other running
 	// VMs of its tree (tree package).
 	Tree *Tree `json:"tree,omitempty"`
@@ -185,6 +198,16 @@ func (c *Config) Check() error {
 	}
 	if c.TCPConnectTimeoutSecs <= 0 {
 		c.TCPConnectTimeoutSecs = 30
+	}
+	if c.Exit != "" {
+		if _, err := socks.Parse(c.Exit); err != nil {
+			return fmt.Errorf("exit: %w", err)
+		}
+		for _, ns := range c.DNSUpstream {
+			if _, err := netip.ParseAddrPort(ns); err != nil {
+				return fmt.Errorf("dns_upstream %q: an address and a port (with an exit)", ns)
+			}
+		}
 	}
 	if t := c.Tree; t != nil {
 		g, err := netip.ParseAddr(t.GuestIP)

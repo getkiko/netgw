@@ -30,6 +30,9 @@ type Event struct {
 const (
 	Blocked     = "blocked"
 	DNSStripped = "dns_stripped"
+	// ExitFailed: an allowed connection was not made because the exit
+	// (the SOCKS5 proxy) did not answer or refused the gateway itself.
+	ExitFailed = "exit_failed"
 )
 
 // Sink rate-limits and writes events. The zero value drops everything.

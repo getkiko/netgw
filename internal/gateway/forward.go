@@ -12,6 +12,8 @@
 //
 // MODIFIED: adapted from gvisor-tap-vsock v0.9.0,
 // pkg/services/forwarder/tcp.go, udp.go and udp_proxy.go.
+// With an exit, connections to public addresses are made through it
+// (exit.go).
 // Changes by Cua: every new TCP connection and UDP flow is checked against
 // the rules before the gateway dials it (a refused TCP connection is
 // reset, a refused UDP flow dropped, and both reported); the host address
@@ -49,6 +51,10 @@ import (
 // Most TCP connections being dialled at once.
 const tcpMaxInFlight = 128
 
+// udpExitTimeout bounds opening a UDP flow through the exit: the flow's
+// datagrams wait for it.
+const udpExitTimeout = 10 * time.Second
+
 func (g *Gateway) target(v policy.Verdict, dst netip.Addr, port uint16) string {
 	if v.ToHostLoopback {
 		dst = g.HostLoopback
@@ -79,6 +85,11 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
 			outbound, err = tree.Dial(ctx, sock, g.tree.Self(), port)
 			cancel()
+		} else if g.viaExit(v, dst) {
+			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
+			outbound, err = g.exit.Dial(ctx, netip.AddrPortFrom(dst, port))
+			cancel()
+			g.exitFailed(err, policy.TCP, dst, port)
 		} else {
 			outbound, err = net.DialTimeout("tcp", g.target(v, dst, port), g.dialTimeout)
 		}
@@ -146,7 +157,19 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			return false
 		}
 		target := g.target(v, dst, port)
+		via := g.viaExit(v, dst)
 		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep)}, func(net.Addr) (net.Conn, error) {
+			if via {
+				ctx, cancel := context.WithTimeout(context.Background(), min(g.dialTimeout, udpExitTimeout))
+				defer cancel()
+				c, err := g.exit.DialUDP(ctx, netip.AddrPortFrom(dst, port))
+				g.exitFailed(err, policy.UDP, dst, port)
+				if err != nil {
+					// Not a nil *socks.UDPConn in a non-nil net.Conn.
+					return nil, err
+				}
+				return c, nil
+			}
 			return net.Dial("udp", target)
 		})
 		key := g.conns.add(&conn{proto: policy.UDP, dst: dst, port: port, close: func() { _ = p.Close() }})

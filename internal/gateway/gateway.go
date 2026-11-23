@@ -48,6 +48,7 @@ import (
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
 	"github.com/trycua/cua/libs/cua/netgw/internal/events"
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
+	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
 
@@ -67,6 +68,8 @@ type Gateway struct {
 	pool  *tap.IPPool
 	// The VM's tree (nil: none): its running members, by tree address.
 	tree *tree.Peers
+	// Where traffic to public addresses leaves (nil: the host's network).
+	exit *socks.Proxy
 
 	// HostLoopback is where a connection to the host address goes when a
 	// rule allows it (127.0.0.1; tests change it).
@@ -167,6 +170,11 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	}
 	if cfg.Tree != nil {
 		g.tree = tree.Open(cfg.Tree.Peers)
+	}
+	if cfg.Exit != "" {
+		if g.exit, err = socks.Parse(cfg.Exit); err != nil {
+			return nil, fmt.Errorf("exit: %w", err)
+		}
 	}
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)

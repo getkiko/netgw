@@ -3,6 +3,9 @@ package gateway
 // The guest's resolver, on the gateway address (and any more DNS addresses
 // of the configuration), port 53 (UDP and TCP).
 //
+// With an exit (exit.go) every question is forwarded through it instead;
+// the filtering below is the same.
+//
 // Questions are answered from the host: A and AAAA through the host's own
 // resolver (so the host's VPN and split DNS apply), other types forwarded
 // to the host's name servers. Before an answer goes back, every address in
@@ -64,6 +67,9 @@ func newResolver(g *Gateway) (*resolver, error) {
 		lookup: net.DefaultResolver.LookupNetIP,
 	}
 	r.nameservers = g.cfg.DNSUpstream
+	if len(r.nameservers) == 0 && g.exit != nil {
+		r.nameservers = exitDNS
+	}
 	if len(r.nameservers) == 0 {
 		if conf, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil {
 			for _, s := range conf.Servers {
@@ -157,7 +163,9 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	switch {
-	case q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA):
+	// With an exit every question goes to the upstream servers through
+	// it, addresses too: the host's resolver would ask from the host.
+	case r.g.exit == nil && q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA):
 		network := "ip4"
 		if q.Qtype == dns.TypeAAAA {
 			network = "ip6"
@@ -254,6 +262,14 @@ func (r *resolver) exists(ctx context.Context, name string) bool {
 // forward sends req to the host's name servers in turn.
 func (r *resolver) forward(req *dns.Msg) *dns.Msg {
 	for _, ns := range r.nameservers {
+		if r.g.exit != nil {
+			resp, err := r.exchangeViaExit(req, ns)
+			if err == nil && resp != nil {
+				return resp
+			}
+			log.Debugf("dns upstream %s through the exit: %v", ns, err)
+			continue
+		}
 		resp, _, err := r.client.Exchange(req, ns)
 		if err == nil && resp != nil && resp.Truncated {
 			tcp := &dns.Client{Net: "tcp", Timeout: r.client.Timeout}

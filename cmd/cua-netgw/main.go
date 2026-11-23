@@ -106,6 +106,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if exit := gw.Exit(); exit != "" {
+		log.Infof("exit: %s", exit)
+	}
 	defer gw.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
