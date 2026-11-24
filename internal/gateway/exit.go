@@ -18,6 +18,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/trycua/cua/libs/cua/netgw/internal/events"
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
+	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
 
 // ReasonExit is the reason of an ExitFailed event.
@@ -43,19 +45,57 @@ var sharedRange = netip.MustParsePrefix("100.64.0.0/10")
 
 // Exit is the exit without its password ("" when there is none).
 func (g *Gateway) Exit() string {
-	if g.exit == nil {
+	e := g.exit()
+	if e == nil {
 		return ""
 	}
-	return g.exit.String()
+	return e.String()
+}
+
+// exit is the exit now (nil: none).
+func (g *Gateway) exit() *socks.Proxy { return g.exitp.Load() }
+
+// errNoExit: the exit was taken away between the decision to use it and
+// the dial. The connection fails; the guest's next one goes the new way.
+var errNoExit = errors.New("the exit was changed")
+
+// dialExitOf dials through e, the exit a connection was decided with,
+// while it is still the one in force.
+func (g *Gateway) dialExitOf(ctx context.Context, e *socks.Proxy, dst netip.AddrPort) (net.Conn, error) {
+	if e == nil || g.exit() != e {
+		return nil, errNoExit
+	}
+	return e.Dial(ctx, dst)
+}
+
+func (g *Gateway) dialExitUDPOf(ctx context.Context, e *socks.Proxy, dst netip.AddrPort) (*socks.UDPConn, error) {
+	if e == nil || g.exit() != e {
+		return nil, errNoExit
+	}
+	return e.DialUDP(ctx, dst)
 }
 
 // viaExit reports whether an allowed connection to dst leaves through the
 // exit.
 func (g *Gateway) viaExit(v policy.Verdict, dst netip.Addr) bool {
-	if g.exit == nil || v.ToHostLoopback {
+	return g.viaExitOf(g.exit(), v, dst)
+}
+
+// viaExitOf is viaExit with e as the exit.
+func (g *Gateway) viaExitOf(e *socks.Proxy, v policy.Verdict, dst netip.Addr) bool {
+	if e == nil || v.ToHostLoopback {
 		return false
 	}
 	return !g.local(dst)
+}
+
+// staleExit reports whether a connection to dst made with the exit e (nil:
+// from the host), and known to the registry by now, went a way that is no
+// longer the one in force. Reconfigure stores the new exit before it closes
+// what the registry holds: a connection registered after that sees the new
+// exit here.
+func (g *Gateway) staleExit(e *socks.Proxy, dst netip.Addr) bool {
+	return !g.local(dst) && !tree.Range.Contains(dst) && g.exit() != e
 }
 
 // local: an address of the host or of the networks around it.
@@ -75,7 +115,7 @@ func (g *Gateway) local(a netip.Addr) bool {
 // destination's: the proxy reached the gateway's request and answered it
 // with a refusal for that destination is an ordinary failed connection.
 func (g *Gateway) exitFailed(err error, proto policy.Proto, dst netip.Addr, port uint16) {
-	if err == nil {
+	if err == nil || errors.Is(err, errNoExit) {
 		return
 	}
 	var refused *socks.Refused
@@ -84,7 +124,7 @@ func (g *Gateway) exitFailed(err error, proto policy.Proto, dst netip.Addr, port
 		return
 	}
 	g.events.Emit(events.ExitFailed, ReasonExit, string(proto), netip.AddrPortFrom(dst, port))
-	log.Warnf("exit %s: %v", g.exit, err)
+	log.Warnf("exit %s: %v", g.Exit(), err)
 }
 
 // udpDownFor is how long questions go straight to TCP after the exit
@@ -95,20 +135,20 @@ const udpDownFor = 5 * time.Minute
 
 // exchangeViaExit asks name server ns through the exit: over UDP, and
 // over TCP when the answer was cut short or UDP got none.
-func (r *resolver) exchangeViaExit(req *dns.Msg, ns string) (*dns.Msg, error) {
+func (r *resolver) exchangeViaExit(u *upstreams, req *dns.Msg, ns string) (*dns.Msg, error) {
 	dst, err := netip.ParseAddrPort(ns)
 	if err != nil {
 		return nil, err
 	}
 	var resp *dns.Msg
-	tryUDP := time.Now().UnixNano() >= r.udpDown.Load()
+	tryUDP := time.Now().UnixNano() >= u.udpDown.Load()
 	if tryUDP {
 		ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
-		u, uerr := r.g.exit.DialUDP(ctx, dst)
+		uc, uerr := u.exit.DialUDP(ctx, dst)
 		cancel()
 		if uerr == nil {
-			resp, _, uerr = r.client.ExchangeWithConn(req, &dns.Conn{Conn: u, UDPSize: udpSize(req)})
-			u.Close()
+			resp, _, uerr = r.client.ExchangeWithConn(req, &dns.Conn{Conn: uc, UDPSize: udpSize(req)})
+			uc.Close()
 		}
 		if uerr != nil {
 			resp = nil
@@ -118,7 +158,7 @@ func (r *resolver) exchangeViaExit(req *dns.Msg, ns string) (*dns.Msg, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
 	defer cancel()
-	c, err := r.g.exit.Dial(ctx, dst)
+	c, err := u.exit.Dial(ctx, dst)
 	if err != nil {
 		r.g.exitFailed(err, policy.TCP, dst.Addr(), dst.Port())
 		// A cut answer is still an answer: the guest asks again over TCP.
@@ -137,7 +177,7 @@ func (r *resolver) exchangeViaExit(req *dns.Msg, ns string) (*dns.Msg, error) {
 	}
 	if tryUDP && resp == nil {
 		// TCP answered what UDP did not.
-		r.udpDown.Store(time.Now().Add(udpDownFor).UnixNano())
+		u.udpDown.Store(time.Now().Add(udpDownFor).UnixNano())
 	}
 	return full, nil
 }

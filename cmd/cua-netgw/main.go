@@ -11,7 +11,9 @@
 //
 // The configuration and the rules file are written by cua (crates/cua-vmm,
 // netgw.rs). The rules file is reloaded when it changes (and on SIGHUP),
-// and a change closes the open connections the new rules refuse.
+// and a change closes the open connections the new rules refuse. SIGHUP
+// also reads the configuration again for its exit and its upstream
+// resolvers (gateway.Reconfigure); the rest of it counts at the start only.
 //
 // Built on gvisor-tap-vsock (Apache-2.0); see NOTICE.
 package main
@@ -117,6 +119,17 @@ func run() error {
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
 		for range hup {
+			if c, err := config.Load(*cfgPath); err != nil {
+				log.Errorf("configuration not reloaded (the exit and the resolvers stay as they are): %v", err)
+			} else if changed, err := gw.Reconfigure(c); err != nil {
+				log.Errorf("configuration not reloaded (the exit and the resolvers stay as they are): %v", err)
+			} else if changed {
+				exit := gw.Exit()
+				if exit == "" {
+					exit = "none"
+				}
+				log.Infof("reloaded: exit %s, %d upstream resolvers named", exit, len(c.DNSUpstream))
+			}
 			select {
 			case kick <- struct{}{}:
 			default:

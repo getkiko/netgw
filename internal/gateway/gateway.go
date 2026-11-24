@@ -31,6 +31,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
@@ -69,7 +70,10 @@ type Gateway struct {
 	// The VM's tree (nil: none): its running members, by tree address.
 	tree *tree.Peers
 	// Where traffic to public addresses leaves (nil: the host's network).
-	exit *socks.Proxy
+	// It can be changed while the gateway runs (reconfigure.go).
+	exitp atomic.Pointer[socks.Proxy]
+	// Reconfigure, one at a time.
+	reconf sync.Mutex
 
 	// HostLoopback is where a connection to the host address goes when a
 	// rule allows it (127.0.0.1; tests change it).
@@ -172,9 +176,11 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 		g.tree = tree.Open(cfg.Tree.Peers)
 	}
 	if cfg.Exit != "" {
-		if g.exit, err = socks.Parse(cfg.Exit); err != nil {
+		p, err := socks.Parse(cfg.Exit)
+		if err != nil {
 			return nil, fmt.Errorf("exit: %w", err)
 		}
+		g.exitp.Store(p)
 	}
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)

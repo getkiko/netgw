@@ -18,8 +18,8 @@
 // the rules before the gateway dials it (a refused TCP connection is
 // reset, a refused UDP flow dropped, and both reported); the host address
 // leads to the host's loopback only when the rules allow it (no NAT
-// table); open connections are tracked so a change of rules can close
-// them; the outbound connection is closed when the guest's endpoint
+// table); open connections are tracked so a change of rules (or of the
+// exit) can close them; the outbound connection is closed when the guest's endpoint
 // cannot be made.
 
 package gateway
@@ -71,6 +71,9 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 			r.Complete(true)
 			return
 		}
+		// the exit for this connection; when it is no longer the one in
+		// force once the connection is known, it is closed (below)
+		exit := g.exit()
 		var outbound net.Conn
 		var err error
 		if tree.Range.Contains(dst) {
@@ -85,9 +88,9 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
 			outbound, err = tree.Dial(ctx, sock, g.tree.Self(), port)
 			cancel()
-		} else if g.viaExit(v, dst) {
+		} else if g.viaExitOf(exit, v, dst) {
 			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
-			outbound, err = g.exit.Dial(ctx, netip.AddrPortFrom(dst, port))
+			outbound, err = g.dialExitOf(ctx, exit, netip.AddrPortFrom(dst, port))
 			cancel()
 			g.exitFailed(err, policy.TCP, dst, port)
 		} else {
@@ -121,6 +124,11 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, close: closeBoth})
 		defer g.conns.remove(key)
 		defer closeBoth()
+		if g.staleExit(exit, dst) {
+			// Reconfigure changed the exit while this one was dialled, and
+			// did not see it to close it
+			return
+		}
 		remote := tcpproxy.DialProxy{
 			DialContext: func(context.Context, string, string) (net.Conn, error) {
 				return outbound, nil
@@ -157,12 +165,13 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			return false
 		}
 		target := g.target(v, dst, port)
-		via := g.viaExit(v, dst)
+		exit := g.exit() // as for TCP
+		via := g.viaExitOf(exit, v, dst)
 		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep)}, func(net.Addr) (net.Conn, error) {
 			if via {
 				ctx, cancel := context.WithTimeout(context.Background(), min(g.dialTimeout, udpExitTimeout))
 				defer cancel()
-				c, err := g.exit.DialUDP(ctx, netip.AddrPortFrom(dst, port))
+				c, err := g.dialExitUDPOf(ctx, exit, netip.AddrPortFrom(dst, port))
 				g.exitFailed(err, policy.UDP, dst, port)
 				if err != nil {
 					// Not a nil *socks.UDPConn in a non-nil net.Conn.
@@ -180,6 +189,9 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			// request (and a new check).
 			ep.Close()
 		}()
+		if g.staleExit(exit, dst) {
+			_ = p.Close()
+		}
 		return true
 	})
 }

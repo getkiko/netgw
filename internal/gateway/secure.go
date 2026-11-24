@@ -53,9 +53,9 @@ type bootstrapped struct {
 
 // secureUpstreams returns, for each name server, how it is asked when it
 // is one over TLS or HTTPS, and nil for one in plain DNS.
-func (r *resolver) secureUpstreams(servers []string) []*secureUpstream {
-	out := make([]*secureUpstream, len(servers))
-	for i, s := range servers {
+func (r *resolver) secureUpstreams(set *upstreams) []*secureUpstream {
+	out := make([]*secureUpstream, len(set.nameservers))
+	for i, s := range set.nameservers {
 		u, err := config.ParseUpstream(s)
 		if err != nil || u.Kind == "" {
 			continue
@@ -73,7 +73,7 @@ func (r *resolver) secureUpstreams(servers []string) []*secureUpstream {
 						if err != nil {
 							return nil, err
 						}
-						return r.dialUpstream(ctx, host, port)
+						return r.dialUpstream(ctx, set, host, port)
 					},
 					TLSClientConfig:     &tls.Config{RootCAs: upstreamRoots, MinVersion: tls.VersionTLS12},
 					ForceAttemptHTTP2:   true,
@@ -90,20 +90,20 @@ func (r *resolver) secureUpstreams(servers []string) []*secureUpstream {
 
 // dialUpstream connects to a name server: through the exit when there is
 // one, never around it.
-func (r *resolver) dialUpstream(ctx context.Context, host, port string) (net.Conn, error) {
+func (r *resolver) dialUpstream(ctx context.Context, set *upstreams, host, port string) (net.Conn, error) {
 	p, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
 		return nil, err
 	}
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
-		if ip, err = r.bootstrap(ctx, host); err != nil {
+		if ip, err = r.bootstrap(ctx, set, host); err != nil {
 			return nil, err
 		}
 	}
 	dst := netip.AddrPortFrom(ip, uint16(p))
-	if r.g.exit != nil {
-		c, err := r.g.exit.Dial(ctx, dst)
+	if set.exit != nil {
+		c, err := set.exit.Dial(ctx, dst)
 		if err != nil {
 			r.g.exitFailed(err, policy.TCP, dst.Addr(), dst.Port())
 		}
@@ -114,15 +114,15 @@ func (r *resolver) dialUpstream(ctx context.Context, host, port string) (net.Con
 }
 
 // bootstrap finds the address of a name server that was named.
-func (r *resolver) bootstrap(ctx context.Context, name string) (netip.Addr, error) {
-	r.bootMu.Lock()
-	b, ok := r.boot[name]
-	r.bootMu.Unlock()
+func (r *resolver) bootstrap(ctx context.Context, set *upstreams, name string) (netip.Addr, error) {
+	set.bootMu.Lock()
+	b, ok := set.boot[name]
+	set.bootMu.Unlock()
 	if ok && time.Now().Before(b.until) {
 		return b.ip, nil
 	}
 	var ip netip.Addr
-	if r.g.exit == nil {
+	if set.exit == nil {
 		ips, err := r.lookup(ctx, "ip4", name)
 		if err != nil {
 			return ip, err
@@ -136,7 +136,7 @@ func (r *resolver) bootstrap(ctx context.Context, name string) (netip.Addr, erro
 		q := new(dns.Msg)
 		q.SetQuestion(dns.Fqdn(name), dns.TypeA)
 		for _, ns := range exitDNS {
-			resp, err := r.exchangeViaExit(q, ns)
+			resp, err := r.exchangeViaExit(set, q, ns)
 			if err != nil || resp == nil {
 				continue
 			}
@@ -153,26 +153,48 @@ func (r *resolver) bootstrap(ctx context.Context, name string) (netip.Addr, erro
 	if !ip.IsValid() {
 		return ip, fmt.Errorf("no address of the name server %s", name)
 	}
-	r.bootMu.Lock()
-	if r.boot == nil {
-		r.boot = map[string]bootstrapped{}
+	set.bootMu.Lock()
+	if set.boot == nil {
+		set.boot = map[string]bootstrapped{}
 	}
-	r.boot[name] = bootstrapped{ip, time.Now().Add(bootstrapFor)}
-	r.bootMu.Unlock()
+	set.boot[name] = bootstrapped{ip, time.Now().Add(bootstrapFor)}
+	set.bootMu.Unlock()
 	return ip, nil
 }
 
-func (r *resolver) exchangeSecure(req *dns.Msg, u *secureUpstream) (*dns.Msg, error) {
+func (r *resolver) exchangeSecure(set *upstreams, req *dns.Msg, u *secureUpstream) (*dns.Msg, error) {
 	if u.Kind == "https" {
-		return r.exchangeHTTPS(req, u)
+		resp, err := r.exchangeHTTPS(req, u)
+		if set.closed.Load() {
+			// the connection went back to the client's idle ones after
+			// close emptied them
+			u.drop()
+		}
+		return resp, err
 	}
-	return r.exchangeTLS(req, u)
+	return r.exchangeTLS(set, req, u)
+}
+
+// drop closes the connections kept to the server.
+func (u *secureUpstream) drop() {
+	if u.http != nil {
+		u.http.CloseIdleConnections()
+	}
+	for u.pool != nil {
+		select {
+		case c := <-u.pool:
+			c.Close()
+			continue
+		default:
+		}
+		break
+	}
 }
 
 // exchangeTLS asks over a kept connection when there is one. A kept one
 // the server has closed since fails at once, and the next is tried, at
 // last a new one.
-func (r *resolver) exchangeTLS(req *dns.Msg, u *secureUpstream) (*dns.Msg, error) {
+func (r *resolver) exchangeTLS(set *upstreams, req *dns.Msg, u *secureUpstream) (*dns.Msg, error) {
 	client := &dns.Client{Net: "tcp", Timeout: r.client.Timeout}
 	for {
 		var c *dns.Conn
@@ -182,7 +204,7 @@ func (r *resolver) exchangeTLS(req *dns.Msg, u *secureUpstream) (*dns.Msg, error
 		default:
 			kept = false
 			ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
-			raw, err := r.dialUpstream(ctx, u.Host, u.Port)
+			raw, err := r.dialUpstream(ctx, set, u.Host, u.Port)
 			if err == nil {
 				t := tls.Client(raw, &tls.Config{ServerName: u.Host, RootCAs: upstreamRoots, MinVersion: tls.VersionTLS12})
 				if err = t.HandshakeContext(ctx); err != nil {
@@ -198,8 +220,18 @@ func (r *resolver) exchangeTLS(req *dns.Msg, u *secureUpstream) (*dns.Msg, error
 		}
 		resp, _, err := client.ExchangeWithConn(req, c)
 		if err == nil {
+			if set.closed.Load() {
+				c.Close() // the set is no longer in force
+				return resp, nil
+			}
 			select {
 			case u.pool <- c:
+				// close may have emptied the pool between the check and
+				// here: it marks the set closed first, so one of the two
+				// sees the other
+				if set.closed.Load() {
+					u.drop()
+				}
 			default:
 				c.Close()
 			}
@@ -245,7 +277,7 @@ func (r *resolver) exchangeHTTPS(req *dns.Msg, u *secureUpstream) (*dns.Msg, err
 	return resp, nil
 }
 
-// bootState is what the resolver keeps of the named servers.
+// bootState is what a set of upstreams keeps of its named servers.
 type bootState struct {
 	bootMu sync.Mutex
 	boot   map[string]bootstrapped

@@ -43,6 +43,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/events"
+	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 )
 
 // answerTTL is the TTL of answers made from the host's resolver.
@@ -57,19 +58,60 @@ var blockedNames = map[string]bool{
 }
 
 type resolver struct {
-	g           *Gateway
+	g      *Gateway
+	client *dns.Client
+	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	// Who is asked, and through what. A question is answered by the set
+	// that was there when it came; Reconfigure puts another in its place.
+	up atomic.Pointer[upstreams]
+}
+
+// upstreams are the servers the resolver asks, with the exit they are
+// asked through.
+type upstreams struct {
+	exit        *socks.Proxy // nil: from the host
 	nameservers []string
-	client      *dns.Client
-	lookup      func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	// named: the configuration names the servers, and nothing is asked
+	// of the host's resolver. secure has, for each name server, how it
+	// is asked over TLS or HTTPS (nil: in plain DNS).
+	named  bool
+	secure []*secureUpstream
 	// Until when (Unix nanoseconds) questions through the exit skip UDP
 	// (exit.go).
 	udpDown atomic.Int64
-	// named: the configuration names the upstream servers, and nothing is
-	// asked of the host's resolver. secure has, for each name server, how
-	// it is asked over TLS or HTTPS (nil: in plain DNS).
-	named  bool
-	secure []*secureUpstream
+	// closed: Reconfigure put another set in force and closed this one; a
+	// connection a question still had is closed, not kept
+	closed atomic.Bool
 	bootState
+}
+
+// newUpstreams is the set for the servers the configuration names (none:
+// the public ones with an exit, the host's own without).
+func (r *resolver) newUpstreams(named []string, exit *socks.Proxy) *upstreams {
+	u := &upstreams{exit: exit, nameservers: named, named: len(named) > 0}
+	if len(u.nameservers) == 0 && exit != nil {
+		u.nameservers = exitDNS
+	}
+	if len(u.nameservers) == 0 {
+		if conf, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil {
+			for _, s := range conf.Servers {
+				u.nameservers = append(u.nameservers, net.JoinHostPort(s, conf.Port))
+			}
+		}
+	}
+	u.secure = r.secureUpstreams(u)
+	return u
+}
+
+// close ends the connections kept to the servers, and those questions
+// still being asked would keep.
+func (u *upstreams) close() {
+	u.closed.Store(true)
+	for _, s := range u.secure {
+		if s != nil {
+			s.drop()
+		}
+	}
 }
 
 func newResolver(g *Gateway) (*resolver, error) {
@@ -78,19 +120,7 @@ func newResolver(g *Gateway) (*resolver, error) {
 		client: &dns.Client{Timeout: 5 * time.Second},
 		lookup: net.DefaultResolver.LookupNetIP,
 	}
-	r.nameservers = g.cfg.DNSUpstream
-	r.named = len(r.nameservers) > 0
-	if len(r.nameservers) == 0 && g.exit != nil {
-		r.nameservers = exitDNS
-	}
-	if len(r.nameservers) == 0 {
-		if conf, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil {
-			for _, s := range conf.Servers {
-				r.nameservers = append(r.nameservers, net.JoinHostPort(s, conf.Port))
-			}
-		}
-	}
-	r.secure = r.secureUpstreams(r.nameservers)
+	r.up.Store(r.newUpstreams(g.cfg.DNSUpstream, g.exit()))
 	mux := dns.HandlerFunc(r.serve)
 	for _, ip := range append([]string{g.cfg.GatewayIP}, g.cfg.DNSIPs...) {
 		addr := tcpip.FullAddress{
@@ -176,10 +206,11 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	u := r.up.Load()
 	switch {
 	// With an exit every question goes to the upstream servers through
 	// it, addresses too: the host's resolver would ask from the host.
-	case r.g.exit == nil && !r.named && q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA):
+	case u.exit == nil && !u.named && q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA):
 		network := "ip4"
 		if q.Qtype == dns.TypeAAAA {
 			network = "ip6"
@@ -209,11 +240,11 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 			}
 		}
 	default:
-		if len(r.nameservers) == 0 {
+		if len(u.nameservers) == 0 {
 			m.Rcode = dns.RcodeServerFailure
 			return m
 		}
-		got := r.forward(req)
+		got := r.forward(u, req)
 		if got == nil {
 			m.Rcode = dns.RcodeServerFailure
 			return m
@@ -274,18 +305,18 @@ func (r *resolver) exists(ctx context.Context, name string) bool {
 }
 
 // forward sends req to the host's name servers in turn.
-func (r *resolver) forward(req *dns.Msg) *dns.Msg {
-	for i, ns := range r.nameservers {
-		if u := r.secure[i]; u != nil {
-			resp, err := r.exchangeSecure(req, u)
+func (r *resolver) forward(u *upstreams, req *dns.Msg) *dns.Msg {
+	for i, ns := range u.nameservers {
+		if su := u.secure[i]; su != nil {
+			resp, err := r.exchangeSecure(u, req, su)
 			if err == nil && resp != nil {
 				return resp
 			}
 			log.Debugf("dns upstream %s: %v", ns, err)
 			continue
 		}
-		if r.g.exit != nil {
-			resp, err := r.exchangeViaExit(req, ns)
+		if u.exit != nil {
+			resp, err := r.exchangeViaExit(u, req, ns)
 			if err == nil && resp != nil {
 				return resp
 			}
