@@ -62,7 +62,11 @@ type Config struct {
 	PIDFile string `json:"pid_file,omitempty"`
 	// LogLevel: "debug", "info", "warning" (default) or "error".
 	LogLevel string `json:"log_level,omitempty"`
-	// DNSUpstream overrides the host's resolvers ("ip:port").
+	// DNSUpstream overrides the host's resolvers: "ip:port" for plain DNS,
+	// "tls://host[:port]" for DNS over TLS, "https://host[:port]/path" for
+	// DNS over HTTPS (ParseUpstream). With one named, every question goes
+	// to them, addresses too, and the host's resolver is asked nothing
+	// (but for the address of a tls or https server that is named).
 	DNSUpstream []string `json:"dns_upstream,omitempty"`
 	// TCPConnectTimeoutSecs bounds an outbound dial (default 30).
 	TCPConnectTimeoutSecs int `json:"tcp_connect_timeout_secs,omitempty"`
@@ -199,11 +203,19 @@ func (c *Config) Check() error {
 	if c.TCPConnectTimeoutSecs <= 0 {
 		c.TCPConnectTimeoutSecs = 30
 	}
+	for _, ns := range c.DNSUpstream {
+		if _, err := ParseUpstream(ns); err != nil {
+			return fmt.Errorf("dns_upstream %q: %w", ns, err)
+		}
+	}
 	if c.Exit != "" {
 		if _, err := socks.Parse(c.Exit); err != nil {
 			return fmt.Errorf("exit: %w", err)
 		}
 		for _, ns := range c.DNSUpstream {
+			if u, _ := ParseUpstream(ns); u.Kind != "" {
+				continue
+			}
 			if _, err := netip.ParseAddrPort(ns); err != nil {
 				return fmt.Errorf("dns_upstream %q: an address and a port (with an exit)", ns)
 			}

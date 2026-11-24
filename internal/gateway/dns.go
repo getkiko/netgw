@@ -3,8 +3,10 @@ package gateway
 // The guest's resolver, on the gateway address (and any more DNS addresses
 // of the configuration), port 53 (UDP and TCP).
 //
-// With an exit (exit.go) every question is forwarded through it instead;
-// the filtering below is the same.
+// With an exit (exit.go) every question is forwarded through it instead,
+// and with upstream servers named (dns_upstream; secure.go for those over
+// TLS and HTTPS) every question goes to them; the filtering below is the
+// same.
 //
 // Questions are answered from the host: A and AAAA through the host's own
 // resolver (so the host's VPN and split DNS apply), other types forwarded
@@ -62,6 +64,12 @@ type resolver struct {
 	// Until when (Unix nanoseconds) questions through the exit skip UDP
 	// (exit.go).
 	udpDown atomic.Int64
+	// named: the configuration names the upstream servers, and nothing is
+	// asked of the host's resolver. secure has, for each name server, how
+	// it is asked over TLS or HTTPS (nil: in plain DNS).
+	named  bool
+	secure []*secureUpstream
+	bootState
 }
 
 func newResolver(g *Gateway) (*resolver, error) {
@@ -71,6 +79,7 @@ func newResolver(g *Gateway) (*resolver, error) {
 		lookup: net.DefaultResolver.LookupNetIP,
 	}
 	r.nameservers = g.cfg.DNSUpstream
+	r.named = len(r.nameservers) > 0
 	if len(r.nameservers) == 0 && g.exit != nil {
 		r.nameservers = exitDNS
 	}
@@ -81,6 +90,7 @@ func newResolver(g *Gateway) (*resolver, error) {
 			}
 		}
 	}
+	r.secure = r.secureUpstreams(r.nameservers)
 	mux := dns.HandlerFunc(r.serve)
 	for _, ip := range append([]string{g.cfg.GatewayIP}, g.cfg.DNSIPs...) {
 		addr := tcpip.FullAddress{
@@ -169,7 +179,7 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 	switch {
 	// With an exit every question goes to the upstream servers through
 	// it, addresses too: the host's resolver would ask from the host.
-	case r.g.exit == nil && q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA):
+	case r.g.exit == nil && !r.named && q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA):
 		network := "ip4"
 		if q.Qtype == dns.TypeAAAA {
 			network = "ip6"
@@ -265,7 +275,15 @@ func (r *resolver) exists(ctx context.Context, name string) bool {
 
 // forward sends req to the host's name servers in turn.
 func (r *resolver) forward(req *dns.Msg) *dns.Msg {
-	for _, ns := range r.nameservers {
+	for i, ns := range r.nameservers {
+		if u := r.secure[i]; u != nil {
+			resp, err := r.exchangeSecure(req, u)
+			if err == nil && resp != nil {
+				return resp
+			}
+			log.Debugf("dns upstream %s: %v", ns, err)
+			continue
+		}
 		if r.g.exit != nil {
 			resp, err := r.exchangeViaExit(req, ns)
 			if err == nil && resp != nil {
