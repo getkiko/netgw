@@ -246,3 +246,68 @@ func TestMappedSpaceRuleDoesNotRefuseIPv4(t *testing.T) {
 		t.Errorf("a mapped /104 rule still names its IPv4 range: %+v", v)
 	}
 }
+
+// The rules files Kiko Space writes for its presets: "internet" refuses the
+// private ranges (the host's LAN address among them), "lan" lifts those
+// refusals and turns block_host_addrs off, so the host's own LAN addresses
+// are reachable like any other LAN machine, on every port.
+const internetPreset = `{"version":1,"default_accept":true,"rules":[
+	{"net":"172.16.0.6/32","ports":[5432],"accept":true,"reason":"preset:localhost"},
+	{"net":"172.16.0.6/32","reason":"default:host-loopback"},
+	{"net":"127.0.0.0/8","reason":"default:reserved"},
+	{"net":"10.0.0.0/8","reason":"default:lan"},
+	{"net":"192.168.0.0/16","reason":"default:lan"}]}`
+
+const lanPreset = `{"version":1,"default_accept":true,"block_host_addrs":false,"rules":[
+	{"net":"172.16.0.6/32","ports":[5432],"accept":true,"reason":"preset:localhost"},
+	{"net":"172.16.0.6/32","reason":"default:host-loopback"},
+	{"net":"127.0.0.0/8","reason":"default:reserved"}]}`
+
+func TestLANPresetReachesTheHostsLANAddresses(t *testing.T) {
+	// The host's addresses change (Wi-Fi switch): HostAddrs is asked for
+	// every decision.
+	addrs := []netip.Addr{a("192.168.1.20"), a("10.1.1.129"), a("fe80::1")}
+	n := &Network{Subnet: testNet.Subnet, HostIP: testNet.HostIP,
+		HostAddrs: func() []netip.Addr { return addrs }}
+	lan, inet := mustParse(t, lanPreset), mustParse(t, internetPreset)
+	for _, p := range []Proto{TCP, UDP} {
+		for _, port := range []uint16{22, 80, 5900} {
+			for _, ip := range []string{"192.168.1.20", "10.1.1.129"} {
+				if v := lan.Decide(n, p, a(ip), port); !v.Accept || v.ToHostLoopback {
+					t.Errorf("lan preset, %s %s:%d: %+v", p, ip, port, v)
+				}
+				if v := inet.Decide(n, p, a(ip), port); v.Accept {
+					t.Errorf("internet preset, %s %s:%d reached the host", p, ip, port)
+				}
+			}
+		}
+	}
+	// A new address after a network switch is judged at once.
+	addrs = []netip.Addr{a("10.9.9.9")}
+	if v := lan.Decide(n, TCP, a("10.9.9.9"), 22); !v.Accept {
+		t.Errorf("new host address: %+v", v)
+	}
+	if v := inet.Decide(n, TCP, a("10.9.9.9"), 22); v.Accept {
+		t.Errorf("internet preset, new host address: %+v", v)
+	}
+	// The loopback stays closed, and the host's address in the virtual
+	// network opens on the listed ports only.
+	for _, f := range []*File{lan, inet} {
+		if v := f.Decide(n, TCP, a("127.0.0.1"), 22); v.Accept || v.Reason != ReasonLoopback {
+			t.Errorf("loopback: %+v", v)
+		}
+		if v := f.Decide(n, TCP, a("172.16.0.6"), 22); v.Accept || v.Reason != ReasonHostLoopback {
+			t.Errorf("host alias, unlisted port: %+v", v)
+		}
+		if v := f.Decide(n, TCP, a("172.16.0.6"), 5432); !v.Accept || !v.ToHostLoopback {
+			t.Errorf("host alias, listed port: %+v", v)
+		}
+	}
+	// A DNS answer naming the host's LAN address is kept under lan only.
+	if strip, _ := lan.StripAnswer(n, a("10.9.9.9")); strip {
+		t.Error("lan preset strips the host's LAN address from an answer")
+	}
+	if strip, _ := inet.StripAnswer(n, a("10.9.9.9")); !strip {
+		t.Error("internet preset keeps the host's LAN address in an answer")
+	}
+}
