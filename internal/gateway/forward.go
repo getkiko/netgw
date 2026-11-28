@@ -12,8 +12,6 @@
 //
 // MODIFIED: adapted from gvisor-tap-vsock v0.9.0,
 // pkg/services/forwarder/tcp.go, udp.go and udp_proxy.go.
-// With an exit, connections to public addresses are made through it
-// (exit.go).
 // Changes by Cua: every new TCP connection and UDP flow is checked against
 // the rules before the gateway dials it (a refused TCP connection is
 // reset, a refused UDP flow dropped, and both reported); the host address
@@ -21,6 +19,8 @@
 // table); open connections are tracked so a change of rules (or of the
 // exit) can close them; the outbound connection is closed when the guest's endpoint
 // cannot be made.
+// Changes by Kiko Space: the check is the safety floor, and what it lets
+// through is made through the exit (exit.go); refusals are logged.
 
 package gateway
 
@@ -43,7 +43,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/events"
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
@@ -76,25 +75,27 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 		exit := g.exit()
 		var outbound net.Conn
 		var err error
-		if tree.Range.Contains(dst) {
-			// The rules allow it; the tree carries it to a running member
-			// of this VM's tree only, never to the host's network.
+		isTree := tree.Range.Contains(dst) && !v.ToHostLoopback
+		switch {
+		case isTree:
+			// The tree carries it to a running member of this VM's tree
+			// only, never to the exit.
 			sock, ok := g.treeSocket(dst)
 			if !ok {
-				g.events.Emit(events.Blocked, tree.ReasonOtherTree, string(policy.TCP), netip.AddrPortFrom(dst, port))
+				g.refused(tree.ReasonOtherTree, policy.TCP, netip.AddrPortFrom(dst, port))
 				r.Complete(true)
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
 			outbound, err = tree.Dial(ctx, sock, g.tree.Self(), port)
 			cancel()
-		} else if g.viaExitOf(exit, v, dst) {
+		case v.ToHostLoopback:
+			outbound, err = net.DialTimeout("tcp", g.target(v, dst, port), g.dialTimeout)
+		default:
 			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
 			outbound, err = g.dialExitOf(ctx, exit, netip.AddrPortFrom(dst, port))
 			cancel()
-			g.exitFailed(err, policy.TCP, dst, port)
-		} else {
-			outbound, err = net.DialTimeout("tcp", g.target(v, dst, port), g.dialTimeout)
+			g.exitFailed(err, policy.TCP, netip.AddrPortFrom(dst, port))
 		}
 		if err != nil {
 			log.Tracef("dial %s: %v", g.target(v, dst, port), err)
@@ -121,12 +122,16 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 				outbound.Close()
 			})
 		}
-		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, close: closeBoth})
+		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, toHost: v.ToHostLoopback, tree: isTree, close: closeBoth})
 		defer g.conns.remove(key)
 		defer closeBoth()
-		if g.staleExit(exit, dst) {
+		if !v.ToHostLoopback && !isTree && g.staleExit(exit) {
 			// Reconfigure changed the exit while this one was dialled, and
 			// did not see it to close it
+			return
+		}
+		if !isTree && g.staleFloor(policy.TCP, dst, port, v) {
+			// or the floor
 			return
 		}
 		remote := tcpproxy.DialProxy{
@@ -149,9 +154,9 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 		if !v.Accept {
 			return true
 		}
-		if tree.Range.Contains(dst) {
+		if tree.Range.Contains(dst) && !v.ToHostLoopback {
 			// The tree carries TCP only.
-			g.events.Emit(events.Blocked, tree.ReasonTCPOnly, string(policy.UDP), netip.AddrPortFrom(dst, port))
+			g.refused(tree.ReasonTCPOnly, policy.UDP, netip.AddrPortFrom(dst, port))
 			return true
 		}
 		var wq waiter.Queue
@@ -166,13 +171,13 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 		}
 		target := g.target(v, dst, port)
 		exit := g.exit() // as for TCP
-		via := g.viaExitOf(exit, v, dst)
+		via := !v.ToHostLoopback
 		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep)}, func(net.Addr) (net.Conn, error) {
 			if via {
 				ctx, cancel := context.WithTimeout(context.Background(), min(g.dialTimeout, udpExitTimeout))
 				defer cancel()
 				c, err := g.dialExitUDPOf(ctx, exit, netip.AddrPortFrom(dst, port))
-				g.exitFailed(err, policy.UDP, dst, port)
+				g.exitFailed(err, policy.UDP, netip.AddrPortFrom(dst, port))
 				if err != nil {
 					// Not a nil *socks.UDPConn in a non-nil net.Conn.
 					return nil, err
@@ -181,7 +186,7 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			}
 			return net.Dial("udp", target)
 		})
-		key := g.conns.add(&conn{proto: policy.UDP, dst: dst, port: port, close: func() { _ = p.Close() }})
+		key := g.conns.add(&conn{proto: policy.UDP, dst: dst, port: port, toHost: v.ToHostLoopback, close: func() { _ = p.Close() }})
 		go func() {
 			p.Run()
 			g.conns.remove(key)
@@ -189,7 +194,7 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			// request (and a new check).
 			ep.Close()
 		}()
-		if g.staleExit(exit, dst) {
+		if via && g.staleExit(exit) || g.staleFloor(policy.UDP, dst, port, v) {
 			_ = p.Close()
 		}
 		return true
@@ -230,7 +235,10 @@ type conn struct {
 	proto policy.Proto
 	dst   netip.Addr
 	port  uint16
-	close func()
+	// toHost: carried to the host's loopback; tree: to a member of the
+	// tree; neither: through the exit
+	toHost, tree bool
+	close        func()
 }
 
 type registry struct {

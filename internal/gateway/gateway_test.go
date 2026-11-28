@@ -2,22 +2,20 @@ package gateway
 
 // End to end without a VM: a guest network stack (gVisor's netstack) on the
 // other end of a QEMU-protocol connection opens connections through the
-// gateway, as a guest kernel would.
+// gateway, as a guest kernel would; a test SOCKS5 server (sockstest) is
+// the exit.
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"io"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,8 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/events"
-	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
+	"github.com/trycua/cua/libs/cua/netgw/internal/socks/sockstest"
 )
 
 const (
@@ -44,50 +41,36 @@ const (
 	gwIP     = "172.16.0.1"
 	hostIP   = "172.16.0.6"
 	guestMAC = "5a:94:ef:e4:0c:ee"
+	// A public address: nothing in these tests may reach it for real, the
+	// test exit sends it to a listener on the loopback.
+	publicIP = "93.184.216.34"
 )
 
 type harness struct {
-	t      *testing.T
-	gw     *Gateway
-	guest  *stack.Stack
-	rules  string
-	events *syncBuffer
-	store  *policy.Store
+	t     *testing.T
+	gw    *Gateway
+	guest *stack.Stack
+	cfg   *config.Config
+	// the exit; its Map refuses every destination until a test says
+	// where they go
+	exit *sockstest.Server
 }
 
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
-
-func newHarness(t *testing.T, rules string) *harness {
-	return newHarnessWith(t, rules, nil)
-}
-
-func newHarnessWith(t *testing.T, rules string, edit func(*config.Config)) *harness {
+// newHarness is a gateway whose exit is a test SOCKS5 server with a user
+// and password, as Kiko Space's sing-box has.
+func newHarness(t *testing.T, edit func(*config.Config)) *harness {
 	t.Helper()
-	dir := t.TempDir()
-	h := &harness{t: t, rules: filepath.Join(dir, "rules.json"), events: &syncBuffer{}}
-	h.writeRules(rules)
+	srv := sockstest.Start(t)
+	srv.User, srv.Pass = "gw", "secret"
+	srv.Map = func(string, netip.AddrPort) string { return "" }
+	h := &harness{t: t, exit: srv}
 	cfg := &config.Config{
 		Subnet:     "172.16.0.0/29",
 		GatewayIP:  gwIP,
 		GatewayMAC: "5a:94:ef:e4:0c:dd",
 		HostIP:     hostIP,
 		Listen:     config.Listen{Qemu: "unix://unused"},
-		Rules:      h.rules,
+		Exit:       "socks5://gw:secret@" + srv.Addr,
 	}
 	if edit != nil {
 		edit(cfg)
@@ -96,16 +79,11 @@ func newHarnessWith(t *testing.T, rules string, edit func(*config.Config)) *harn
 		t.Fatal(err)
 	}
 	cfg.TCPConnectTimeoutSecs = 3
-	store, err := policy.Open(h.rules)
+	gw, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.store = store
-	gw, err := New(cfg, store, events.New(h.events, time.Millisecond, 1000))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.gw = gw
+	h.gw, h.cfg = gw, cfg
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -115,16 +93,45 @@ func newHarnessWith(t *testing.T, rules string, edit func(*config.Config)) *harn
 	return h
 }
 
-func (h *harness) writeRules(s string) {
-	h.t.Helper()
-	tmp := h.rules + ".tmp"
-	if err := os.WriteFile(tmp, []byte(s), 0o600); err != nil {
-		h.t.Fatal(err)
-	}
-	if err := os.Rename(tmp, h.rules); err != nil {
-		h.t.Fatal(err)
-	}
+// to sends every destination of the exit to addr.
+func to(addr string) func(string, netip.AddrPort) string {
+	return func(string, netip.AddrPort) string { return addr }
 }
+
+func udpEcho(t *testing.T) (string, uint16) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], from)
+		}
+	}()
+	return pc.LocalAddr().String(), uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+}
+
+func udpRoundTrip(t *testing.T, c net.Conn) error {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write([]byte("hi")); err != nil {
+		return err
+	}
+	buf := make([]byte, 16)
+	n, err := c.Read(buf)
+	if err == nil && string(buf[:n]) != "hi" {
+		t.Fatalf("udp echo: %q", buf[:n])
+	}
+	return err
+}
+
+func itoa(p uint16) string { return strconv.Itoa(int(p)) }
 
 // guestStack is a guest at 172.16.0.2/29 behind the gateway, speaking
 // QEMU's stream protocol (a 32-bit length, then an Ethernet frame).
@@ -248,39 +255,44 @@ func refused(t *testing.T, err error) {
 	}
 }
 
-func (h *harness) waitEvent(kind, reason, dst string) {
-	h.t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, line := range strings.Split(h.events.String(), "\n") {
-			var e events.Event
-			if json.Unmarshal([]byte(line), &e) == nil && e.Kind == kind && e.Reason == reason && e.Dst == dst {
-				return
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	h.t.Fatalf("no %s %s %s event in:\n%s", kind, reason, dst, h.events.String())
-}
-
-const openRules = `{"version":1,"default_accept":true,"rules":[{"net":"0.0.0.0/0","accept":true}]}`
-
-func TestHostLoopbackIsRefusedEvenUnderAllowAll(t *testing.T) {
+func TestTheFloorRefuses(t *testing.T) {
 	port := echo(t, "127.0.0.1:0")
-	h := newHarness(t, openRules)
-	// (A guest kernel does not send 127.0.0.0/8 out; the rules refuse it
-	// anyway, see the policy tests.)
-	_, err := h.dialTCP(hostIP, port)
-	refused(t, err)
-	h.waitEvent(events.Blocked, policy.ReasonHostLoopback, hostIP+":"+itoa(port))
-	_, err = h.dialTCP("169.254.169.254", 80)
-	refused(t, err)
-	h.waitEvent(events.Blocked, policy.ReasonMetadata, "169.254.169.254:80")
-	_, err = h.dialTCP(gwIP, 22)
-	refused(t, err)
+	h := newHarness(t, nil)
+	h.exit.Map = to("127.0.0.1:" + itoa(port))
+	for _, dst := range []string{hostIP, "169.254.169.254", "172.16.0.3", gwIP} {
+		_, err := h.dialTCP(dst, port)
+		refused(t, err)
+	}
+	if seen := h.exit.Seen(); len(seen) != 0 {
+		t.Fatalf("the exit was asked for %v", seen)
+	}
 }
 
-func TestTheHostsOwnAddressIsRefused(t *testing.T) {
+func TestTheHostPortsReachTheHostLoopback(t *testing.T) {
+	port := echo(t, "127.0.0.1:0")
+	other := echo(t, "127.0.0.1:0")
+	uaddr, uport := udpEcho(t)
+	_ = uaddr
+	h := newHarness(t, func(c *config.Config) { c.HostPorts = []uint16{port, uport} })
+	c, err := h.dialTCP(hostIP, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	roundTrip(t, c)
+	_, err = h.dialTCP(hostIP, other)
+	refused(t, err)
+	u := h.dialUDP(hostIP, uport)
+	defer u.Close()
+	if err := udpRoundTrip(t, u); err != nil {
+		t.Fatalf("udp to a host port: %v", err)
+	}
+	if seen := h.exit.Seen(); len(seen) != 0 {
+		t.Fatalf("the host went to the exit: %v", seen)
+	}
+}
+
+func TestTheHostsOwnAddress(t *testing.T) {
 	var lan netip.Addr
 	for _, a := range hostAddrs()() {
 		if a.Is4() && !a.IsLoopback() && !a.IsLinkLocalUnicast() {
@@ -292,239 +304,359 @@ func TestTheHostsOwnAddressIsRefused(t *testing.T) {
 		t.Skip("no IPv4 interface address on this host")
 	}
 	port := echo(t, net.JoinHostPort(lan.String(), "0"))
-	h := newHarness(t, openRules)
+	h := newHarness(t, nil)
+	h.exit.Map = func(_ string, dst netip.AddrPort) string { return dst.String() }
 	_, err := h.dialTCP(lan.String(), port)
 	refused(t, err)
-	h.waitEvent(events.Blocked, policy.ReasonHostAddress, lan.String()+":"+itoa(port))
-}
+	if seen := h.exit.Seen(); len(seen) != 0 {
+		t.Fatalf("the exit was asked for %v", seen)
+	}
 
-func TestListedLocalhostPortsReachTheHostLoopback(t *testing.T) {
-	port := echo(t, "127.0.0.1:0")
-	other := echo(t, "127.0.0.1:0")
-	h := newHarness(t, `{"version":1,"default_accept":true,"rules":[
-		{"net":"`+hostIP+`/32","ports":[`+itoa(port)+`],"proto":"tcp","accept":true}]}`)
-	c, err := h.dialTCP(hostIP, port)
+	off := false
+	h = newHarness(t, func(c *config.Config) { c.BlockHostAddrs = &off })
+	h.exit.Map = func(_ string, dst netip.AddrPort) string { return dst.String() }
+	c, err := h.dialTCP(lan.String(), port)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.Close()
 	roundTrip(t, c)
-	_, err = h.dialTCP(hostIP, other)
-	refused(t, err)
+	if seen := h.exit.Seen(); !slices.Equal(seen, []string{"tcp " + lan.String() + ":" + itoa(port)}) {
+		t.Fatalf("the exit saw %v", seen)
+	}
+}
 
-	// A change of rules closes the connection they no longer allow.
-	h.writeRules(openRules)
-	if changed, err := h.store.Reload(); !changed || err != nil {
-		t.Fatalf("reload: %v %v", changed, err)
+// Public and local addresses alike go to the exit, which decides.
+func TestEverythingElseGoesToTheExit(t *testing.T) {
+	port := echo(t, "127.0.0.1:0")
+	uaddr, _ := udpEcho(t)
+	h := newHarness(t, nil)
+	h.exit.Map = func(proto string, _ netip.AddrPort) string {
+		if proto == "udp" {
+			return uaddr
+		}
+		return "127.0.0.1:" + itoa(port)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.Read(make([]byte, 1)); err == nil {
-		t.Fatal("the connection stayed open")
+	for _, dst := range []string{publicIP, "10.1.2.3", "192.168.1.1", "100.64.0.1"} {
+		c, err := h.dialTCP(dst, 443)
+		if err != nil {
+			t.Fatalf("%s: %v", dst, err)
+		}
+		roundTrip(t, c)
+		c.Close()
 	}
-	_, err = h.dialTCP(hostIP, port)
+	u := h.dialUDP(publicIP, 443)
+	defer u.Close()
+	if err := udpRoundTrip(t, u); err != nil {
+		t.Fatalf("udp through the exit: %v", err)
+	}
+	want := []string{"tcp " + publicIP + ":443", "tcp 10.1.2.3:443", "tcp 192.168.1.1:443", "tcp 100.64.0.1:443", "udp " + publicIP + ":443"}
+	if seen := h.exit.Seen(); !slices.Equal(seen, want) {
+		t.Fatalf("the exit saw %v, want %v", seen, want)
+	}
+}
+
+// An exit that does not answer: no connection, and nothing from the host.
+func TestNoExitNoConnection(t *testing.T) {
+	h := newHarness(t, nil)
+	h.exit.Close()
+	_, err := h.dialTCP(publicIP, 443)
 	refused(t, err)
 }
 
-func TestUserDenyAndDefaultDrop(t *testing.T) {
-	h := newHarness(t, `{"version":1,"default_accept":false,"rules":[
-		{"net":"10.0.0.0/8","accept":false,"reason":"default:lan"}]}`)
-	_, err := h.dialTCP("10.1.2.3", 80)
-	refused(t, err)
-	h.waitEvent(events.Blocked, "default:lan", "10.1.2.3:80")
-	_, err = h.dialTCP("192.0.2.10", 443)
-	refused(t, err)
-	h.waitEvent(events.Blocked, policy.ReasonDefaultNone, "192.0.2.10:443")
-}
-
-func TestUDPFollowsTheRules(t *testing.T) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+// dnsServer answers DNS over TCP on the loopback: A records from answers,
+// NXDOMAIN for other names; it counts its connections.
+func dnsServer(t *testing.T, answers map[string][]string, conns *atomic.Int32) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, from, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			_, _ = pc.WriteTo(buf[:n], from)
+	srv := &dns.Server{Listener: &countingListener{Listener: ln, n: conns}, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		ips, ok := answers[req.Question[0].Name]
+		if !ok {
+			m.Rcode = dns.RcodeNameError
 		}
-	}()
-	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
-	h := newHarness(t, `{"version":1,"default_accept":true,"rules":[
-		{"net":"`+hostIP+`","ports":[`+itoa(port)+`],"proto":"udp","accept":true}]}`)
+		for _, ip := range ips {
+			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(ip)})
+		}
+		_ = w.WriteMsg(m)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return ln.Addr().String()
+}
 
-	c := h.dialUDP(hostIP, port)
+type countingListener struct {
+	net.Listener
+	n *atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil && l.n != nil {
+		l.n.Add(1)
+	}
+	return c, err
+}
+
+// ask asks the gateway's resolver at ip (UDP, or TCP).
+func (h *harness) ask(ip, name string, qtype uint16, overTCP bool) *dns.Msg {
+	h.t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion(name, qtype)
+	var c net.Conn
+	if overTCP {
+		var err error
+		if c, err = h.dialTCP(ip, 53); err != nil {
+			h.t.Fatal(err)
+		}
+	} else {
+		c = h.dialUDP(ip, 53)
+	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.Write([]byte("hi")); err != nil {
-		t.Fatal(err)
+	dc := &dns.Conn{Conn: c}
+	if err := dc.WriteMsg(q); err != nil {
+		h.t.Fatal(err)
 	}
-	buf := make([]byte, 16)
-	n, err := c.Read(buf)
-	if err != nil || string(buf[:n]) != "hi" {
-		t.Fatalf("udp echo: %q %v", buf[:n], err)
-	}
-
-	// Another host port: dropped.
-	other, err := net.ListenPacket("udp", "127.0.0.1:0")
+	m, err := dc.ReadMsg()
 	if err != nil {
-		t.Fatal(err)
+		h.t.Fatal(err)
 	}
-	defer other.Close()
-	otherPort := uint16(other.LocalAddr().(*net.UDPAddr).Port)
-	d := h.dialUDP(hostIP, otherPort)
-	defer d.Close()
-	_, _ = d.Write([]byte("hi"))
-	_ = other.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if _, _, err := other.ReadFrom(buf); err == nil {
-		t.Fatal("udp to an unlisted host port arrived")
-	}
-	h.waitEvent(events.Blocked, policy.ReasonHostLoopback, hostIP+":"+itoa(otherPort))
+	return m
 }
 
-func TestDNSStripsRebindingAnswers(t *testing.T) {
-	h := newHarness(t, `{"version":1,"default_accept":true,"rules":[
-		{"net":"10.0.0.0/8","accept":false,"reason":"default:lan"}]}`)
-	h.gw.dns.lookup = func(_ context.Context, network, host string) ([]netip.Addr, error) {
-		switch host {
-		case "rebind.example.":
-			return []netip.Addr{
-				netip.MustParseAddr("127.0.0.1"),
-				netip.MustParseAddr("10.0.0.7"),
-				netip.MustParseAddr("93.184.216.34"),
-			}, nil
-		case "private.example.":
-			return []netip.Addr{netip.MustParseAddr("10.0.0.8")}, nil
+func TestDNSGoesToTheExit(t *testing.T) {
+	var conns atomic.Int32
+	srv := dnsServer(t, map[string][]string{
+		"example.com.":    {publicIP},
+		"rebind.example.": {"127.0.0.1", hostIP, "169.254.169.254", "10.0.0.7", publicIP},
+	}, &conns)
+	h := newHarness(t, nil)
+	h.exit.Map = func(proto string, dst netip.AddrPort) string {
+		if proto == "tcp" && dst.String() == gwIP+":53" {
+			return srv
 		}
-		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		return ""
 	}
-	ask := func(name string, qtype uint16) *dns.Msg {
-		t.Helper()
-		c := h.dialUDP(gwIP, 53)
-		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		q := new(dns.Msg)
-		q.SetQuestion(name, qtype)
-		wire, _ := q.Pack()
-		if _, err := c.Write(wire); err != nil {
-			t.Fatal(err)
+	for _, overTCP := range []bool{false, true} {
+		m := h.ask(gwIP, "example.com.", dns.TypeA, overTCP)
+		if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != publicIP {
+			t.Fatalf("example.com (tcp %v): %v", overTCP, m)
 		}
-		buf := make([]byte, 4096)
-		n, err := c.Read(buf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := new(dns.Msg)
-		if err := m.Unpack(buf[:n]); err != nil {
-			t.Fatal(err)
-		}
-		return m
 	}
-	m := ask("rebind.example.", dns.TypeA)
-	if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "93.184.216.34" {
-		t.Fatalf("answers: %v", m.Answer)
+	// what the floor refuses is removed; a local address is the exit's
+	// to judge
+	m := h.ask(gwIP, "rebind.example.", dns.TypeA, false)
+	var got []string
+	for _, rr := range m.Answer {
+		got = append(got, rr.(*dns.A).A.String())
 	}
-	h.waitEvent(events.DNSStripped, policy.ReasonLoopback, "127.0.0.1")
-	h.waitEvent(events.DNSStripped, "default:lan", "10.0.0.7")
-	if m := ask("private.example.", dns.TypeA); m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 {
-		t.Fatalf("private answer kept: %v", m)
+	if !slices.Equal(got, []string{"10.0.0.7", publicIP}) {
+		t.Fatalf("rebind answers: %v", got)
 	}
-	if m := ask("metadata.google.internal.", dns.TypeA); m.Rcode != dns.RcodeNameError {
-		t.Fatalf("metadata name: %v", m)
-	}
-	if m := ask("7.0.0.10.in-addr.arpa.", dns.TypePTR); m.Rcode != dns.RcodeNameError {
-		t.Fatalf("reverse lookup of a refused address: %v", m)
-	}
-	if m := ask("missing.example.", dns.TypeA); m.Rcode != dns.RcodeNameError {
+	if m := h.ask(gwIP, "missing.example.", dns.TypeA, false); m.Rcode != dns.RcodeNameError {
 		t.Fatalf("missing name: %v", m)
 	}
-	// No name the guest chose is ever in the events.
-	if s := h.events.String(); strings.Contains(s, "example") || strings.Contains(s, "metadata") {
-		t.Fatalf("a name leaked into the events: %s", s)
+	// one kept connection for every question
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("%d connections to the exit's DNS", n)
+	}
+	asked := len(h.exit.Seen())
+	// answered here, the exit not asked
+	if m := h.ask(gwIP, "host.", dns.TypeA, false); len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != hostIP {
+		t.Fatalf("host: %v", m)
+	}
+	if m := h.ask(gwIP, "metadata.google.internal.", dns.TypeA, false); m.Rcode != dns.RcodeNameError {
+		t.Fatalf("metadata name: %v", m)
+	}
+	if m := h.ask(gwIP, "1.0.0.127.in-addr.arpa.", dns.TypePTR, false); m.Rcode != dns.RcodeNameError {
+		t.Fatalf("reverse lookup of a refused address: %v", m)
+	}
+	if n := len(h.exit.Seen()); n != asked {
+		t.Fatalf("the exit was asked: %v", h.exit.Seen())
+	}
+	for _, s := range h.exit.Seen() {
+		if s != "tcp "+gwIP+":53" {
+			t.Fatalf("the exit saw %s", s)
+		}
 	}
 }
 
-// `host` names the machine at the host address; no other answer for it
-// leaves the gateway.
-func TestHostNameAnswersTheHostAddress(t *testing.T) {
-	h := newHarness(t, `{"version":1,"default_accept":true,"rules":[]}`)
-	h.gw.dns.lookup = func(_ context.Context, _, host string) ([]netip.Addr, error) {
-		t.Fatalf("host went upstream: %s", host)
-		return nil, nil
-	}
-	c := h.dialUDP(gwIP, 53)
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	q := new(dns.Msg)
-	q.SetQuestion("host.", dns.TypeA)
-	wire, _ := q.Pack()
-	if _, err := c.Write(wire); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 4096)
-	n, err := c.Read(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := new(dns.Msg)
-	if err := m.Unpack(buf[:n]); err != nil {
-		t.Fatal(err)
-	}
-	if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != hostIP {
-		t.Fatalf("host: %v", m.Answer)
+func TestNoExitNoDNS(t *testing.T) {
+	h := newHarness(t, nil)
+	h.exit.Close()
+	if m := h.ask(gwIP, "example.com.", dns.TypeA, false); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("without the exit: %v", m)
 	}
 }
-
-func itoa(p uint16) string { return strconv.Itoa(int(p)) }
 
 // QEMU's user-network layout: the host's address is the gateway's own; DNS
-// still answers there, and the host opens only through an exact rule.
+// still answers there, and the host opens on the host ports only.
 func TestTheGatewayAddressCanStandForTheHost(t *testing.T) {
 	port := echo(t, "127.0.0.1:0")
 	other := echo(t, "127.0.0.1:0")
-	h := newHarnessWith(t, `{"version":1,"default_accept":true,"rules":[
-		{"net":"`+gwIP+`/32","ports":[`+itoa(port)+`],"accept":true},
-		{"net":"0.0.0.0/0","accept":true}]}`, func(c *config.Config) {
+	srv := dnsServer(t, map[string][]string{"example.com.": {publicIP}}, nil)
+	h := newHarness(t, func(c *config.Config) {
 		c.HostIP = gwIP
 		c.DNSIPs = []string{"172.16.0.3"}
+		c.HostPorts = []uint16{port}
 	})
+	h.exit.Map = to(srv)
 	c, err := h.dialTCP(gwIP, port)
 	if err != nil {
 		t.Fatal(err)
 	}
 	roundTrip(t, c)
+	c.Close()
 	_, err = h.dialTCP(gwIP, other)
 	refused(t, err)
-	h.waitEvent(events.Blocked, policy.ReasonHostLoopback, gwIP+":"+itoa(other))
-	h.gw.dns.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
-	}
 	for _, ip := range []string{gwIP, "172.16.0.3"} {
-		d := h.dialUDP(ip, 53)
-		_ = d.SetDeadline(time.Now().Add(5 * time.Second))
-		q := new(dns.Msg)
-		q.SetQuestion("example.com.", dns.TypeA)
-		wire, _ := q.Pack()
-		if _, err := d.Write(wire); err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, 1500)
-		n, err := d.Read(buf)
-		d.Close()
-		if err != nil {
-			t.Fatalf("dns on %s: %v", ip, err)
-		}
-		m := new(dns.Msg)
-		if err := m.Unpack(buf[:n]); err != nil || len(m.Answer) != 1 {
-			t.Fatalf("dns on %s: %v %v", ip, m, err)
+		if m := h.ask(ip, "example.com.", dns.TypeA, false); len(m.Answer) != 1 {
+			t.Fatalf("dns on %s: %v", ip, m)
 		}
 	}
 }
 
+func (h *harness) reconfigure(edit func(*config.Config)) bool {
+	h.t.Helper()
+	c := *h.cfg
+	c.HostPorts = slices.Clone(c.HostPorts)
+	edit(&c)
+	changed, err := h.gw.Reconfigure(&c)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return changed
+}
+
+func closed(t *testing.T, c net.Conn) {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the connection is still open")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("the connection was not closed")
+	}
+}
+
+// The exit is changed under a running gateway: new connections and
+// questions go the new way, and the open ones made through the old exit
+// are closed; those to the host's loopback stay.
+func TestTheExitIsChangedWhileRunning(t *testing.T) {
+	port := echo(t, "127.0.0.1:0")
+	h := newHarness(t, func(c *config.Config) { c.HostPorts = []uint16{port} })
+	h.exit.Map = to("127.0.0.1:" + itoa(port))
+	b := sockstest.Start(t)
+	b.Map = to("127.0.0.1:" + itoa(port))
+
+	old, err := h.dialTCP(publicIP, 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	roundTrip(t, old)
+	host, err := h.dialTCP(hostIP, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	mark := h.gw.probe("mark")
+	if mark != "ok "+Mark(h.cfg) {
+		t.Fatalf("the mark: %s", mark)
+	}
+
+	if h.reconfigure(func(*config.Config) {}) {
+		t.Fatal("the same configuration counted as a change")
+	}
+	if !h.reconfigure(func(c *config.Config) { c.Exit = "socks5://" + b.Addr }) {
+		t.Fatal("another exit did not count as a change")
+	}
+	if got := h.gw.probe("mark"); got == mark {
+		t.Fatalf("the mark stayed %s", got)
+	}
+	closed(t, old)
+	roundTrip(t, host)
+	c, err := h.dialTCP(publicIP, 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c)
+	c.Close()
+	if len(h.exit.Seen()) != 1 || len(b.Seen()) != 1 {
+		t.Fatalf("the exits saw %v and %v", h.exit.Seen(), b.Seen())
+	}
+	if _, err := h.gw.Reconfigure(&config.Config{Exit: "http://127.0.0.1:1"}); err == nil {
+		t.Fatal("an exit that is none was taken")
+	}
+	if _, err := h.gw.Reconfigure(&config.Config{}); err == nil {
+		t.Fatal("no exit was taken")
+	}
+}
+
+// The host ports are changed under a running gateway: a connection to a
+// port no longer open is closed, a new port opens.
+func TestTheHostPortsAreChangedWhileRunning(t *testing.T) {
+	a := echo(t, "127.0.0.1:0")
+	b := echo(t, "127.0.0.1:0")
+	h := newHarness(t, func(c *config.Config) { c.HostPorts = []uint16{a} })
+	ca, err := h.dialTCP(hostIP, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ca.Close()
+	roundTrip(t, ca)
+	_, err = h.dialTCP(hostIP, b)
+	refused(t, err)
+	if !h.reconfigure(func(c *config.Config) { c.HostPorts = []uint16{b} }) {
+		t.Fatal("other host ports did not count as a change")
+	}
+	closed(t, ca)
+	cb, err := h.dialTCP(hostIP, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, cb)
+	cb.Close()
+	_, err = h.dialTCP(hostIP, a)
+	refused(t, err)
+}
+
+// A connection decided with an exit that was replaced before it was
+// registered is closed, not carried the old way.
+func TestAConnectionOfTheOldExitIsStale(t *testing.T) {
+	h := newHarness(t, nil)
+	e := h.gw.exit()
+	if h.gw.staleExit(e) {
+		t.Fatal("the exit in force is stale")
+	}
+	h.reconfigure(func(c *config.Config) { c.Exit = "socks5://127.0.0.1:1" })
+	if !h.gw.staleExit(e) {
+		t.Fatal("the old exit is not stale")
+	}
+}
+
+func TestTheLimiter(t *testing.T) {
+	l := newLimiter(10*time.Second, 2)
+	now := time.Unix(1000, 0)
+	l.now = func() time.Time { return now }
+	if !l.allow("a") || l.allow("a") || !l.allow("b") {
+		t.Fatal("once per interval per key")
+	}
+	if l.allow("c") {
+		t.Fatal("a full limiter lets a scan through")
+	}
+	now = now.Add(11 * time.Second)
+	if !l.allow("a") || !l.allow("d") {
+		t.Fatal("after the interval")
+	}
+}
+
 // A published port: the host dials its loopback, the gateway carries the
-// connection to the guest (host-initiated, so the rules do not apply).
+// connection to the guest (host-initiated, so the floor does not apply).
 func TestForwardsReachTheGuest(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -532,7 +664,7 @@ func TestForwardsReachTheGuest(t *testing.T) {
 	}
 	hostPort := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
-	h := newHarnessWith(t, `{"version":1,"default_accept":false,"rules":[]}`, func(c *config.Config) {
+	h := newHarness(t, func(c *config.Config) {
 		c.Forwards = []config.Forward{{Host: "127.0.0.1:" + strconv.Itoa(hostPort), Guest: guestIP + ":8080"}}
 		c.StaticLeases = map[string]string{guestIP: guestMAC}
 	})

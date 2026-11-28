@@ -1,30 +1,25 @@
-// Package policy decides, for every connection a guest opens, whether the
-// gateway dials it.
+// Package policy is the gateway's safety floor: what it refuses for every
+// connection a guest opens, whatever the rest of the way decides.
 //
-// The decision has three parts, in this order (the first that answers
-// wins):
+// Everything the floor lets through is handed to the exit (a SOCKS5 server,
+// in Kiko Space the VM's sing-box), which applies the VM's own rules
+// (presets, the local network, domain rules), resolves the names and picks
+// the way out. The floor is what must hold even when that exit is
+// misconfigured, so it is kept outside of it:
 //
-//  1. Locked denies the gateway applies whatever the rules say: the host's
-//     loopback (127.0.0.0/8, ::1), 0.0.0.0/8, the cloud metadata endpoints,
-//     multicast, broadcast and the virtual network's own subnet.
-//  2. The host itself: the virtual network's host address (which the
-//     gateway maps to the host's loopback) and, unless BlockHostAddrs is
-//     off, the host's own interface addresses. Only a rule whose network
-//     is exactly that one address (a /32 or /128) may open them, so a
-//     broad allow such as 0.0.0.0/0 never reaches the host.
-//  3. The rules file: an ordered list, first match wins, then the default.
-//
-// The rules file is written by cua (crates/cua-vmm, netgw.rs) and may be
-// replaced at any time; see Store.
+//  1. Locked denies: the host's loopback (127.0.0.0/8, ::1), 0.0.0.0/8, the
+//     cloud metadata endpoints, multicast, broadcast.
+//  2. The host address of the virtual network (HostIP), which the gateway
+//     maps to the host's loopback: open only on Floor.HostPorts, and then
+//     carried to the loopback directly, never to the exit.
+//  3. The virtual network's own subnet.
+//  4. The host's own interface addresses, unless Floor.BlockHostAddrs is
+//     off (then they go to the exit like any other address).
 package policy
 
 import (
-	"encoding/json"
-	"fmt"
 	"net/netip"
-	"os"
 	"slices"
-	"strings"
 )
 
 // Proto is a transport protocol.
@@ -35,139 +30,7 @@ const (
 	UDP Proto = "udp"
 )
 
-// Rule is one entry of the rules file.
-type Rule struct {
-	// Net is an address or a CIDR (IPv4 or IPv6).
-	Net string `json:"net"`
-	// Ports limits the rule to these destination ports (empty: every port).
-	Ports []uint16 `json:"ports,omitempty"`
-	// Proto limits the rule to one protocol ("tcp", "udp"; empty: both).
-	Proto Proto `json:"proto,omitempty"`
-	// Accept dials a matching connection; false refuses it.
-	Accept bool `json:"accept"`
-	// Reason is the id reported when this rule refuses a connection
-	// ("user:deny", "default:lan", ...).
-	Reason string `json:"reason,omitempty"`
-
-	prefix netip.Prefix
-}
-
-// File is the rules file.
-type File struct {
-	// Version is 1.
-	Version int `json:"version"`
-	// Rules, in order; the first match wins.
-	Rules []Rule `json:"rules"`
-	// DefaultAccept is the verdict when no rule matches.
-	DefaultAccept bool `json:"default_accept"`
-	// DefaultReason is reported when the default refuses ("default:none").
-	DefaultReason string `json:"default_reason,omitempty"`
-	// BlockHostAddrs refuses the host's own interface addresses unless an
-	// exact rule opens one (on unless the file says false).
-	BlockHostAddrs *bool `json:"block_host_addrs,omitempty"`
-	// Domains are rules by name (exact, or `*.example.com` for its
-	// subdomains): see DomainVerdict.
-	Domains *Domains `json:"domains,omitempty"`
-}
-
-// Domains are the rules by name. A denied name gets REFUSED from the
-// gateway's resolver, and the addresses it resolved to are refused. An
-// allowed name is resolved, and the addresses it resolved to (for as long
-// as the answer lives) are reachable even where only a default deny would
-// refuse them; the platform's denies, the host and the user's own address
-// denies still win, and an answer in a blocked range is still removed.
-type Domains struct {
-	Allow []string `json:"allow,omitempty"`
-	Deny  []string `json:"deny,omitempty"`
-}
-
-// MaxDomains is the most names one list may hold.
-const MaxDomains = 1024
-
-// ValidDomain reports whether p is a name rule: `example.com` or
-// `*.example.com` (letters, digits, `-`, dots; at least two labels).
-func ValidDomain(p string) bool {
-	p = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p)), ".")
-	p = strings.TrimPrefix(p, "*.")
-	labels := strings.Split(p, ".")
-	if len(labels) < 2 || len(p) > 253 {
-		return false
-	}
-	for _, l := range labels {
-		if l == "" || len(l) > 63 || strings.HasPrefix(l, "-") || strings.HasSuffix(l, "-") {
-			return false
-		}
-		for _, c := range l {
-			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// matchDomain reports whether name matches pattern: exactly, or for
-// `*.example.com` any subdomain of example.com (not example.com itself).
-func matchDomain(pattern, name string) bool {
-	pattern = strings.TrimSuffix(strings.ToLower(pattern), ".")
-	name = strings.TrimSuffix(strings.ToLower(name), ".")
-	if rest, ok := strings.CutPrefix(pattern, "*."); ok {
-		return strings.HasSuffix(name, "."+rest)
-	}
-	return name == pattern
-}
-
-// DomainVerdict is the rule by name for name: -1 denied, 1 allowed, 0 none.
-// A deny wins over an allow.
-func (f *File) DomainVerdict(name string) int {
-	if f.Domains == nil {
-		return 0
-	}
-	for _, p := range f.Domains.Deny {
-		if matchDomain(p, name) {
-			return -1
-		}
-	}
-	for _, p := range f.Domains.Allow {
-		if matchDomain(p, name) {
-			return 1
-		}
-	}
-	return 0
-}
-
-// defaultsToNone reports whether what no rule names is refused (the
-// `none` preset, `custom` from none).
-func (f *File) defaultsToNone() bool {
-	if !f.DefaultAccept {
-		return true
-	}
-	for i := range f.Rules {
-		if f.Rules[i].Reason == ReasonDefaultNone {
-			return true
-		}
-	}
-	return false
-}
-
-// DNSAllowed reports whether the gateway's resolver answers a question for
-// name: never for a denied name; for an allowed one always; otherwise
-// unless nothing is reachable by default (so a Space with no network can't
-// carry data out in its questions).
-func (f *File) DNSAllowed(name string) bool {
-	switch f.DomainVerdict(name) {
-	case -1:
-		return false
-	case 1:
-		return true
-	}
-	return !f.defaultsToNone()
-}
-
-// MaxRules is the most rules one file may hold.
-const MaxRules = 4096
-
-// Reasons the gateway reports on its own.
+// Reasons the floor refuses with.
 const (
 	ReasonLoopback     = "platform:loopback"
 	ReasonMetadata     = "platform:metadata"
@@ -175,92 +38,16 @@ const (
 	ReasonMulticast    = "platform:multicast"
 	ReasonHostLoopback = "default:host-loopback"
 	ReasonHostAddress  = "default:host-address"
-	ReasonUserDeny     = "user:deny"
-	ReasonDefaultNone  = "default:none"
 )
 
-// Parse checks a rules file.
-func Parse(data []byte) (*File, error) {
-	var f File
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		return nil, fmt.Errorf("rules: %w", err)
-	}
-	if f.Version != 1 {
-		return nil, fmt.Errorf("rules: version %d (this gateway reads version 1)", f.Version)
-	}
-	if len(f.Rules) > MaxRules {
-		return nil, fmt.Errorf("rules: %d rules, at most %d", len(f.Rules), MaxRules)
-	}
-	for i := range f.Rules {
-		r := &f.Rules[i]
-		p, err := parseNet(r.Net)
-		if err != nil {
-			return nil, fmt.Errorf("rules[%d]: %w", i, err)
-		}
-		r.prefix = p
-		switch r.Proto {
-		case "", TCP, UDP:
-		default:
-			return nil, fmt.Errorf("rules[%d]: proto %q (tcp, udp or none)", i, r.Proto)
-		}
-		if r.Reason == "" && !r.Accept {
-			r.Reason = ReasonUserDeny
-		}
-	}
-	if f.DefaultReason == "" {
-		f.DefaultReason = ReasonDefaultNone
-	}
-	if d := f.Domains; d != nil {
-		if len(d.Allow) > MaxDomains || len(d.Deny) > MaxDomains {
-			return nil, fmt.Errorf("rules: at most %d names in a list", MaxDomains)
-		}
-		for _, p := range append(append([]string{}, d.Allow...), d.Deny...) {
-			if !ValidDomain(p) {
-				return nil, fmt.Errorf("rules: domain %q (example.com or *.example.com)", p)
-			}
-		}
-	}
-	return &f, nil
-}
-
-// Load reads and checks a rules file.
-func Load(path string) (*File, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return Parse(data)
-}
-
-func parseNet(s string) (netip.Prefix, error) {
-	s = strings.TrimSpace(s)
-	if strings.Contains(s, "/") {
-		p, err := netip.ParsePrefix(s)
-		if err != nil {
-			return netip.Prefix{}, fmt.Errorf("net %q: %w", s, err)
-		}
-		return normalizePrefix(p.Masked()), nil
-	}
-	a, err := netip.ParseAddr(s)
-	if err != nil {
-		return netip.Prefix{}, fmt.Errorf("net %q: %w", s, err)
-	}
-	a = a.Unmap()
-	return netip.PrefixFrom(a, a.BitLen()), nil
-}
-
-// normalizePrefix turns ::ffff:a.b.c.d/96+n into a.b.c.d/n, so mapped
-// forms are judged as IPv4. The whole mapped space (::ffff:0:0/96, a
-// "reserved" rule's way of naming it) is left as an IPv6 prefix: it would
-// turn into 0.0.0.0/0 and refuse every IPv4 destination, while Normalize
-// already judges a mapped address as the IPv4 address it carries.
-func normalizePrefix(p netip.Prefix) netip.Prefix {
-	if p.Addr().Is4In6() && p.Bits() > 96 {
-		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
-	}
-	return p
+// Floor is what the configuration says of the floor; it may change while
+// the gateway runs.
+type Floor struct {
+	// HostPorts are the ports of the host's loopback the guest reaches at
+	// the host address (TCP and UDP).
+	HostPorts []uint16
+	// BlockHostAddrs refuses the host's own interface addresses.
+	BlockHostAddrs bool
 }
 
 // Normalize judges IPv4-mapped (::ffff:0:0/96) and NAT64 (64:ff9b::/96)
@@ -318,25 +105,20 @@ type Network struct {
 	HostAddrs func() []netip.Addr
 }
 
-// Verdict is the answer for one connection.
+// Verdict is the floor's answer for one connection.
 type Verdict struct {
 	Accept bool
 	// Reason is set when Accept is false.
 	Reason string
-	// ToHostLoopback: dial the host's loopback instead (the destination was
-	// HostIP).
+	// ToHostLoopback: dial the host's loopback, not the exit (the
+	// destination was HostIP on one of the host ports).
 	ToHostLoopback bool
 }
 
-// Decide answers whether the guest may open proto to dst:port.
-func (f *File) Decide(n *Network, proto Proto, dst netip.Addr, port uint16) Verdict {
-	return f.DecideNamed(n, proto, dst, port, nil)
-}
-
-// DecideNamed is Decide for a destination the gateway's resolver answered
-// for `names` (live answers only): a denied name refuses it, an allowed
-// name lets it through where only a default deny would refuse it.
-func (f *File) DecideNamed(n *Network, proto Proto, dst netip.Addr, port uint16, names []string) Verdict {
+// Decide answers whether the guest may open proto to dst:port, and where
+// it goes when it may.
+func (f *Floor) Decide(n *Network, proto Proto, dst netip.Addr, port uint16) Verdict {
+	_ = proto // the floor is the same for TCP and UDP
 	dst = Normalize(dst)
 	switch {
 	case inAny(loopbackNets, dst):
@@ -347,60 +129,26 @@ func (f *File) DecideNamed(n *Network, proto Proto, dst netip.Addr, port uint16,
 		return Verdict{Reason: ReasonMulticast}
 	}
 	if n.HostIP.IsValid() && dst == n.HostIP {
-		if r := f.exact(dst, proto, port); r != nil {
-			if r.Accept {
-				return Verdict{Accept: true, ToHostLoopback: true}
-			}
-			return Verdict{Reason: r.Reason}
+		if slices.Contains(f.HostPorts, port) {
+			return Verdict{Accept: true, ToHostLoopback: true}
 		}
 		return Verdict{Reason: ReasonHostLoopback}
 	}
 	if n.Subnet.IsValid() && n.Subnet.Contains(dst) {
 		return Verdict{Reason: ReasonGateway}
 	}
-	if f.blockHostAddrs() && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
-		if r := f.exact(dst, proto, port); r != nil {
-			if r.Accept {
-				return Verdict{Accept: true}
-			}
-			return Verdict{Reason: r.Reason}
-		}
+	if f.BlockHostAddrs && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
 		return Verdict{Reason: ReasonHostAddress}
 	}
-	named := 0
-	for _, name := range names {
-		switch f.DomainVerdict(name) {
-		case -1:
-			return Verdict{Reason: ReasonUserDeny}
-		case 1:
-			named = 1
-		}
-	}
-	for i := range f.Rules {
-		r := &f.Rules[i]
-		if r.matches(dst, proto, port) {
-			if r.Accept {
-				return Verdict{Accept: true}
-			}
-			// An allowed name beats the defaults, never a user's or the
-			// platform's deny.
-			if named == 1 && strings.HasPrefix(r.Reason, "default:") {
-				return Verdict{Accept: true}
-			}
-			return Verdict{Reason: r.Reason}
-		}
-	}
-	if f.DefaultAccept || named == 1 {
-		return Verdict{Accept: true}
-	}
-	return Verdict{Reason: f.DefaultReason}
+	return Verdict{Accept: true}
 }
 
-// StripAnswer reports whether a DNS answer of dst should be removed (and
-// why): the address is refused on every port, so a name that resolves to
-// it (a rebinding answer such as 127.0.0.1 or 10.0.0.1) never reaches the
-// guest. Rules limited to ports or one protocol do not count.
-func (f *File) StripAnswer(n *Network, dst netip.Addr) (bool, string) {
+// StripAnswer reports whether a DNS answer of dst is removed before it
+// reaches the guest (and why): the floor refuses that address on every
+// port, so a name that resolves to it (a rebinding answer such as
+// 127.0.0.1 or the host address) is not given out. The host address is
+// stripped even when host ports are open: `host` is the name for it.
+func (f *Floor) StripAnswer(n *Network, dst netip.Addr) (bool, string) {
 	dst = Normalize(dst)
 	switch {
 	case inAny(loopbackNets, dst):
@@ -414,47 +162,8 @@ func (f *File) StripAnswer(n *Network, dst netip.Addr) (bool, string) {
 	case n.Subnet.IsValid() && n.Subnet.Contains(dst):
 		return true, ReasonGateway
 	}
-	if f.blockHostAddrs() && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
+	if f.BlockHostAddrs && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
 		return true, ReasonHostAddress
 	}
-	for i := range f.Rules {
-		r := &f.Rules[i]
-		if len(r.Ports) > 0 || r.Proto != "" || !r.prefix.Contains(dst) {
-			continue
-		}
-		if r.Accept {
-			return false, ""
-		}
-		return true, r.Reason
-	}
-	if f.DefaultAccept {
-		return false, ""
-	}
-	return true, f.DefaultReason
-}
-
-func (f *File) blockHostAddrs() bool {
-	return f.BlockHostAddrs == nil || *f.BlockHostAddrs
-}
-
-// exact is the first rule that names exactly dst (a /32 or /128) and
-// matches proto and port.
-func (f *File) exact(dst netip.Addr, proto Proto, port uint16) *Rule {
-	for i := range f.Rules {
-		r := &f.Rules[i]
-		if r.prefix.Bits() == dst.BitLen() && r.prefix.Addr() == dst && r.matches(dst, proto, port) {
-			return r
-		}
-	}
-	return nil
-}
-
-func (r *Rule) matches(dst netip.Addr, proto Proto, port uint16) bool {
-	if !r.prefix.Contains(dst) {
-		return false
-	}
-	if r.Proto != "" && r.Proto != proto {
-		return false
-	}
-	return len(r.Ports) == 0 || slices.Contains(r.Ports, port)
+	return false, ""
 }

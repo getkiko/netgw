@@ -3,27 +3,27 @@ package gateway
 // The guest's resolver, on the gateway address (and any more DNS addresses
 // of the configuration), port 53 (UDP and TCP).
 //
-// With an exit (exit.go) every question is forwarded through it instead,
-// and with upstream servers named (dns_upstream; secure.go for those over
-// TLS and HTTPS) every question goes to them; the filtering below is the
-// same.
+// The gateway answers a few names itself and hands every other question to
+// the exit: as DNS over TCP, through a CONNECT to the gateway's own address
+// and port 53, which the exit (the VM's sing-box) takes as a question for
+// its own DNS (a hijack-dns route rule). The exit's DNS servers and rules
+// are the VM's; the gateway asks no resolver of its own, neither the host's
+// nor one on the internet. Connections to the exit are kept, so a question
+// costs no new handshake.
 //
-// Questions are answered from the host: A and AAAA through the host's own
-// resolver (so the host's VPN and split DNS apply), other types forwarded
-// to the host's name servers. Before an answer goes back, every address in
-// it (A, AAAA, and the address hints of SVCB/HTTPS records) that the rules
-// refuse on every port is removed, so a name that resolves to 127.0.0.1,
-// 10.0.0.1 or a metadata address (DNS rebinding) never reaches the guest.
-// A reverse lookup of such an address gets NXDOMAIN, and so do the cloud
+// Before an answer goes back, every address in it (A, AAAA, and the
+// address hints of SVCB/HTTPS records) that the safety floor refuses on
+// every port is removed, so a name that resolves to 127.0.0.1, the host
+// address or a metadata address (DNS rebinding) never reaches the guest. A
+// reverse lookup of such an address gets NXDOMAIN, and so do the cloud
 // metadata names.
 //
-// Names are never logged: the events carry the reason and the removed
-// address only.
+// Names are never logged.
 //
 // Two kinds of names are answered here and never leave the gateway:
 //
-//   - `host`: the machine that runs the Space, at the host address (only
-//     the ports its rules open answer there);
+//   - `host`: the machine that runs the VM, at the host address (only the
+//     host ports answer there);
 //   - `<space>.<tree>`: a member of the VM's own tree, at its tree address
 //     (from the peers file). A name of another tree is not known here.
 
@@ -42,12 +42,12 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/events"
+	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 )
 
-// answerTTL is the TTL of answers made from the host's resolver.
-const answerTTL = 60
+// dnsKeep is how many idle connections to the exit the resolver keeps.
+const dnsKeep = 4
 
 // Names that always get NXDOMAIN (cloud metadata).
 var blockedNames = map[string]bool{
@@ -60,56 +60,45 @@ var blockedNames = map[string]bool{
 type resolver struct {
 	g      *Gateway
 	client *dns.Client
-	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
-	// Who is asked, and through what. A question is answered by the set
-	// that was there when it came; Reconfigure puts another in its place.
-	up atomic.Pointer[upstreams]
+	// Where the questions go: the exit in force with its kept
+	// connections. A question is asked of the one there when it came;
+	// Reconfigure puts another in its place when the exit changes.
+	up atomic.Pointer[dnsExit]
 }
 
-// upstreams are the servers the resolver asks, with the exit they are
-// asked through.
-type upstreams struct {
-	exit        *socks.Proxy // nil: from the host
-	nameservers []string
-	// named: the configuration names the servers, and nothing is asked
-	// of the host's resolver. secure has, for each name server, how it
-	// is asked over TLS or HTTPS (nil: in plain DNS).
-	named  bool
-	secure []*secureUpstream
-	// Until when (Unix nanoseconds) questions through the exit skip UDP
-	// (exit.go).
-	udpDown atomic.Int64
-	// closed: Reconfigure put another set in force and closed this one; a
-	// connection a question still had is closed, not kept
+// dnsExit is the exit the resolver asks, with the connections it keeps.
+type dnsExit struct {
+	exit *socks.Proxy
+	// where the CONNECT goes: the gateway's own address, port 53
+	dst  netip.AddrPort
+	pool chan *dns.Conn
+	// closed: another exit is in force; a connection a question still had
+	// is closed, not kept
 	closed atomic.Bool
-	bootState
 }
 
-// newUpstreams is the set for the servers the configuration names (none:
-// the public ones with an exit, the host's own without).
-func (r *resolver) newUpstreams(named []string, exit *socks.Proxy) *upstreams {
-	u := &upstreams{exit: exit, nameservers: named, named: len(named) > 0}
-	if len(u.nameservers) == 0 && exit != nil {
-		u.nameservers = exitDNS
+func (r *resolver) newDNSExit(exit *socks.Proxy) *dnsExit {
+	return &dnsExit{
+		exit: exit,
+		dst:  netip.AddrPortFrom(netip.MustParseAddr(r.g.cfg.GatewayIP), 53),
+		pool: make(chan *dns.Conn, dnsKeep),
 	}
-	if len(u.nameservers) == 0 {
-		if conf, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil {
-			for _, s := range conf.Servers {
-				u.nameservers = append(u.nameservers, net.JoinHostPort(s, conf.Port))
-			}
-		}
-	}
-	u.secure = r.secureUpstreams(u)
-	return u
 }
 
-// close ends the connections kept to the servers, and those questions
-// still being asked would keep.
-func (u *upstreams) close() {
+// close ends the kept connections, and those questions still being asked
+// would keep.
+func (u *dnsExit) close() {
 	u.closed.Store(true)
-	for _, s := range u.secure {
-		if s != nil {
-			s.drop()
+	u.drop()
+}
+
+func (u *dnsExit) drop() {
+	for {
+		select {
+		case c := <-u.pool:
+			c.Close()
+		default:
+			return
 		}
 	}
 }
@@ -117,10 +106,9 @@ func (u *upstreams) close() {
 func newResolver(g *Gateway) (*resolver, error) {
 	r := &resolver{
 		g:      g,
-		client: &dns.Client{Timeout: 5 * time.Second},
-		lookup: net.DefaultResolver.LookupNetIP,
+		client: &dns.Client{Net: "tcp", Timeout: 5 * time.Second},
 	}
-	r.up.Store(r.newUpstreams(g.cfg.DNSUpstream, g.exit()))
+	r.up.Store(r.newDNSExit(g.exit()))
 	mux := dns.HandlerFunc(r.serve)
 	for _, ip := range append([]string{g.cfg.GatewayIP}, g.cfg.DNSIPs...) {
 		addr := tcpip.FullAddress{
@@ -190,12 +178,6 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 		// Any other type: the name exists with no such record.
 		return m
 	}
-	rules := r.g.rules.Current()
-	if q.Qtype != dns.TypePTR && !rules.DNSAllowed(name) {
-		// A denied name, or no network: the question goes no further.
-		m.Rcode = dns.RcodeRefused
-		return m
-	}
 	if q.Qtype == dns.TypePTR {
 		if ip, ok := reverseAddr(name); ok {
 			if strip, _ := r.strip(ip); strip {
@@ -204,72 +186,19 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	u := r.up.Load()
-	switch {
-	// With an exit every question goes to the upstream servers through
-	// it, addresses too: the host's resolver would ask from the host.
-	case u.exit == nil && !u.named && q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA):
-		network := "ip4"
-		if q.Qtype == dns.TypeAAAA {
-			network = "ip6"
-		}
-		ips, err := r.lookup(ctx, network, q.Name)
-		if err != nil {
-			var de *net.DNSError
-			if errors.As(err, &de) && de.IsNotFound {
-				// No such name, or no address of this family.
-				if len(ips) == 0 && r.exists(ctx, q.Name) {
-					break
-				}
-				m.Rcode = dns.RcodeNameError
-			} else {
-				m.Rcode = dns.RcodeServerFailure
-			}
-			break
-		}
-		for _, ip := range ips {
-			hdr := dns.RR_Header{Name: q.Name, Class: dns.ClassINET, Ttl: answerTTL}
-			if q.Qtype == dns.TypeA && ip.Unmap().Is4() {
-				hdr.Rrtype = dns.TypeA
-				m.Answer = append(m.Answer, &dns.A{Hdr: hdr, A: net.IP(ip.Unmap().AsSlice())})
-			} else if q.Qtype == dns.TypeAAAA && ip.Is6() && !ip.Is4In6() {
-				hdr.Rrtype = dns.TypeAAAA
-				m.Answer = append(m.Answer, &dns.AAAA{Hdr: hdr, AAAA: net.IP(ip.AsSlice())})
-			}
-		}
-	default:
-		if len(u.nameservers) == 0 {
-			m.Rcode = dns.RcodeServerFailure
-			return m
-		}
-		got := r.forward(u, req)
-		if got == nil {
-			m.Rcode = dns.RcodeServerFailure
-			return m
-		}
-		got.Id = req.Id
-		m = got
+	got, err := r.forward(r.up.Load(), req)
+	if errors.Is(err, errNoExit) {
+		// Reconfigure changed the exit meanwhile: ask the new one
+		got, err = r.forward(r.up.Load(), req)
 	}
-	r.filter(m)
-	// The addresses an allowed name resolved to stay reachable for as long
-	// as the answer lives.
-	if rules.DomainVerdict(name) == 1 {
-		for _, rr := range m.Answer {
-			switch a := rr.(type) {
-			case *dns.A:
-				if ip, ok := netip.AddrFromSlice(a.A); ok {
-					r.g.bound.add(ip.Unmap(), name, time.Duration(a.Hdr.Ttl)*time.Second)
-				}
-			case *dns.AAAA:
-				if ip, ok := netip.AddrFromSlice(a.AAAA); ok {
-					r.g.bound.add(ip, name, time.Duration(a.Hdr.Ttl)*time.Second)
-				}
-			}
-		}
+	if err != nil {
+		log.Debugf("dns: %v", err)
+		m.Rcode = dns.RcodeServerFailure
+		return m
 	}
-	return m
+	got.Id = req.Id
+	r.filter(got)
+	return got
 }
 
 // HostName is the name a Space uses for the machine that runs it.
@@ -297,48 +226,58 @@ func (r *resolver) localName(name string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// exists reports whether name has an address of either family (so a
-// missing AAAA is NODATA, not NXDOMAIN).
-func (r *resolver) exists(ctx context.Context, name string) bool {
-	ips, _ := r.lookup(ctx, "ip", name)
-	return len(ips) > 0
-}
-
-// forward sends req to the host's name servers in turn.
-func (r *resolver) forward(u *upstreams, req *dns.Msg) *dns.Msg {
-	for i, ns := range u.nameservers {
-		if su := u.secure[i]; su != nil {
-			resp, err := r.exchangeSecure(u, req, su)
-			if err == nil && resp != nil {
-				return resp
+// forward asks the exit u, over a kept connection when there is one. A
+// kept one the exit has closed since fails at once, and the next is tried,
+// at last a new one.
+func (r *resolver) forward(u *dnsExit, req *dns.Msg) (*dns.Msg, error) {
+	for {
+		var c *dns.Conn
+		kept := true
+		select {
+		case c = <-u.pool:
+		default:
+			kept = false
+			ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
+			raw, err := r.g.dialExitOf(ctx, u.exit, u.dst)
+			cancel()
+			if err != nil {
+				r.g.exitFailed(err, policy.TCP, u.dst)
+				return nil, err
 			}
-			log.Debugf("dns upstream %s: %v", ns, err)
-			continue
+			c = &dns.Conn{Conn: raw}
 		}
-		if u.exit != nil {
-			resp, err := r.exchangeViaExit(u, req, ns)
-			if err == nil && resp != nil {
-				return resp
+		resp, _, err := r.client.ExchangeWithConn(req, c)
+		if err == nil {
+			if u.closed.Load() {
+				c.Close() // another exit is in force
+				return resp, nil
 			}
-			log.Debugf("dns upstream %s through the exit: %v", ns, err)
-			continue
+			select {
+			case u.pool <- c:
+				// close may have emptied the pool between the check and
+				// here: it marks the exit closed first, so one of the two
+				// sees the other
+				if u.closed.Load() {
+					u.drop()
+				}
+			default:
+				c.Close()
+			}
+			return resp, nil
 		}
-		resp, _, err := r.client.Exchange(req, ns)
-		if err == nil && resp != nil && resp.Truncated {
-			tcp := &dns.Client{Net: "tcp", Timeout: r.client.Timeout}
-			resp, _, err = tcp.Exchange(req, ns)
+		c.Close()
+		var ne net.Error
+		if !kept || errors.As(err, &ne) && ne.Timeout() {
+			// a kept connection the exit closed fails at once; one that
+			// timed out was asked, and the next would be asked again
+			return nil, err
 		}
-		if err == nil && resp != nil {
-			return resp
-		}
-		log.Debugf("dns upstream %s: %v", ns, err)
 	}
-	return nil
 }
 
-// strip asks the rules whether an answer of ip is removed.
+// strip asks the floor whether an answer of ip is removed.
 func (r *resolver) strip(ip netip.Addr) (bool, string) {
-	return r.g.rules.Current().StripAnswer(&r.g.network, ip)
+	return r.g.floor.Load().StripAnswer(&r.g.network, ip)
 }
 
 // filter removes the refused addresses from every section of m.
@@ -405,7 +344,9 @@ func (r *resolver) keep(ip net.IP) bool {
 		return false
 	}
 	if strip, reason := r.strip(a); strip {
-		r.g.events.Emit(events.DNSStripped, reason, "", netip.AddrPortFrom(a.Unmap(), 0))
+		if r.g.said.allow("stripped " + reason + " " + a.Unmap().String()) {
+			log.Infof("dns answer %s removed: %s", a.Unmap(), reason)
+		}
 		return false
 	}
 	return true

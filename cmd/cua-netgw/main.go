@@ -1,6 +1,8 @@
 // cua-netgw is the Cua network gateway: the user-mode network of one VM
 // (a macOS microVM, a QEMU VM on macOS or Windows, a macOS VM), where every
-// connection the guest opens is checked against the Space's network rules.
+// connection the guest opens is checked against a safety floor and then
+// handed to the exit, a SOCKS5 server that applies the VM's own rules (in
+// Kiko Space the VM's sing-box).
 //
 //	cua-netgw -config gateway.json
 //	cua-netgw -tree-relay tree-relay.json
@@ -9,11 +11,9 @@
 // network namespace: it carries the guest's TCP to its tree's other running
 // VMs and theirs to it (relay package).
 //
-// The configuration and the rules file are written by cua (crates/cua-vmm,
-// netgw.rs). The rules file is reloaded when it changes (and on SIGHUP),
-// and a change closes the open connections the new rules refuse. SIGHUP
-// also reads the configuration again for its exit and its upstream
-// resolvers (gateway.Reconfigure); the rest of it counts at the start only.
+// The configuration is written by Kiko Space (internal/netgw). SIGHUP reads
+// it again for its exit, host ports and block_host_addrs
+// (gateway.Reconfigure); the rest of it counts at the start only.
 //
 // Built on gvisor-tap-vsock (Apache-2.0); see NOTICE.
 package main
@@ -36,9 +36,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/events"
 	"github.com/trycua/cua/libs/cua/netgw/internal/gateway"
-	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 	"github.com/trycua/cua/libs/cua/netgw/internal/relay"
 )
 
@@ -54,19 +52,11 @@ func main() {
 
 func run() error {
 	cfgPath := flag.String("config", "", "the gateway's configuration (JSON)")
-	check := flag.String("check-rules", "", "check a rules file and exit")
 	relayPath := flag.String("tree-relay", "", "run as the tree relay of a Linux VM's namespace (JSON configuration)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("cua-netgw", version)
-		return nil
-	}
-	if *check != "" {
-		if _, err := policy.Load(*check); err != nil {
-			return err
-		}
-		fmt.Println("ok")
 		return nil
 	}
 	if *relayPath != "" {
@@ -91,54 +81,27 @@ func run() error {
 	default:
 		log.SetLevel(log.WarnLevel)
 	}
-	rules, err := policy.Open(cfg.Rules)
-	if err != nil {
-		return fmt.Errorf("rules: %w", err)
-	}
-	var sink *events.Sink
-	if cfg.Events != "" {
-		f, err := events.OpenFile(cfg.Events, 1<<20)
-		if err != nil {
-			return fmt.Errorf("events: %w", err)
-		}
-		defer f.Close()
-		sink = events.New(f, 10*time.Second, 50)
-	}
-	gw, err := gateway.New(cfg, rules, sink)
+	gw, err := gateway.New(cfg)
 	if err != nil {
 		return err
 	}
-	if exit := gw.Exit(); exit != "" {
-		log.Infof("exit: %s", exit)
-	}
+	log.Infof("exit: %s", gw.Exit())
 	defer gw.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	kick := make(chan struct{}, 1)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
 		for range hup {
 			if c, err := config.Load(*cfgPath); err != nil {
-				log.Errorf("configuration not reloaded (the exit and the resolvers stay as they are): %v", err)
+				log.Errorf("configuration not reloaded (the exit and the host ports stay as they are): %v", err)
 			} else if changed, err := gw.Reconfigure(c); err != nil {
-				log.Errorf("configuration not reloaded (the exit and the resolvers stay as they are): %v", err)
+				log.Errorf("configuration not reloaded (the exit and the host ports stay as they are): %v", err)
 			} else if changed {
-				exit := gw.Exit()
-				if exit == "" {
-					exit = "none"
-				}
-				log.Infof("reloaded: exit %s, %d upstream resolvers named", exit, len(c.DNSUpstream))
-			}
-			select {
-			case kick <- struct{}{}:
-			default:
+				log.Infof("reloaded: exit %s, %d host ports", gw.Exit(), len(c.HostPorts))
 			}
 		}
 	}()
-	go rules.Watch(250*time.Millisecond, kick, ctx.Done(), func(err error) {
-		log.Errorf("rules not reloaded (the previous rules stay in force): %v", err)
-	})
 
 	g, ctx := errgroup.WithContext(ctx)
 	// The VM's tree, when it has one: members' connections in, its own out.

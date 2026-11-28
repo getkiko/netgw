@@ -1,5 +1,5 @@
 // Package config reads the gateway's configuration file (JSON, written by
-// cua: crates/cua-vmm, netgw.rs).
+// Kiko Space: internal/netgw).
 package config
 
 import (
@@ -9,8 +9,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 )
 
@@ -54,33 +56,27 @@ type Config struct {
 	Control string `json:"control,omitempty"`
 	// Listen is where the VM's network device connects.
 	Listen Listen `json:"listen"`
-	// Rules is the rules file (policy package), reloaded when it changes.
-	Rules string `json:"rules"`
-	// Events is a file to append blocked-connection events to (JSON lines).
-	Events string `json:"events,omitempty"`
+	// Exit (socks5://[user:password@]host:port) is where every connection
+	// and UDP flow the safety floor (policy package) lets through goes, by
+	// CONNECT and UDP ASSOCIATE: the VM's own rules, its DNS and its way
+	// out are the exit's (in Kiko Space the VM's sing-box). The guest's DNS
+	// questions to the gateway are sent to it as DNS over TCP to
+	// GatewayIP:53, for it to answer. Nothing falls back to the host's own
+	// network: when the exit does not answer, those connections fail. Only
+	// the host address (on HostPorts) and the tree keep a way of their own.
+	Exit string `json:"exit"`
+	// HostPorts are the ports of the host's loopback the guest reaches at
+	// HostIP (TCP and UDP); every other port of HostIP is refused.
+	HostPorts []uint16 `json:"host_ports,omitempty"`
+	// BlockHostAddrs refuses the host's own interface addresses (on unless
+	// false). Off, they go to the exit like any other address.
+	BlockHostAddrs *bool `json:"block_host_addrs,omitempty"`
 	// PIDFile gets the gateway's process id.
 	PIDFile string `json:"pid_file,omitempty"`
 	// LogLevel: "debug", "info", "warning" (default) or "error".
 	LogLevel string `json:"log_level,omitempty"`
-	// DNSUpstream overrides the host's resolvers: "ip:port" for plain DNS,
-	// "tls://host[:port]" for DNS over TLS, "https://host[:port]/path" for
-	// DNS over HTTPS (ParseUpstream). With one named, every question goes
-	// to them, addresses too, and the host's resolver is asked nothing
-	// (but for the address of a tls or https server that is named).
-	DNSUpstream []string `json:"dns_upstream,omitempty"`
 	// TCPConnectTimeoutSecs bounds an outbound dial (default 30).
 	TCPConnectTimeoutSecs int `json:"tcp_connect_timeout_secs,omitempty"`
-	// Exit, when set (socks5://[user:password@]host:port), is where the
-	// guest's traffic to public addresses leaves: every TCP connection
-	// and UDP flow the rules allow is made through this SOCKS5 proxy
-	// (CONNECT, UDP ASSOCIATE), and the resolver asks DNSUpstream through
-	// it (1.1.1.1 and 8.8.8.8 when none is given) instead of the host's
-	// resolver. Nothing falls back to the host's own network: when the
-	// proxy does not answer, those connections fail. What stays on its
-	// own path: the host address, the host's own addresses, private,
-	// link-local and shared (100.64.0.0/10) addresses the rules allow,
-	// the tree and the forwards.
-	Exit string `json:"exit,omitempty"`
 	// Tree, when set, carries TCP between this VM and the other running
 	// VMs of its tree (tree package).
 	Tree *Tree `json:"tree,omitempty"`
@@ -132,8 +128,6 @@ func Load(path string) (*Config, error) {
 			*p = filepath.Join(dir, *p)
 		}
 	}
-	abs(&c.Rules)
-	abs(&c.Events)
 	abs(&c.PIDFile)
 	if c.Tree != nil {
 		abs(&c.Tree.Peers)
@@ -142,6 +136,14 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &c, nil
+}
+
+// Floor is the safety floor the configuration says (policy package).
+func (c *Config) Floor() *policy.Floor {
+	return &policy.Floor{
+		HostPorts:      slices.Clone(c.HostPorts),
+		BlockHostAddrs: c.BlockHostAddrs == nil || *c.BlockHostAddrs,
+	}
 }
 
 // Check validates the configuration and fills defaults.
@@ -197,29 +199,22 @@ func (c *Config) Check() error {
 	if c.Listen.Vfkit == "" && c.Listen.Qemu == "" {
 		return fmt.Errorf("listen: no endpoint (vfkit or qemu)")
 	}
-	if c.Rules == "" {
-		return fmt.Errorf("rules: no rules file")
-	}
 	if c.TCPConnectTimeoutSecs <= 0 {
 		c.TCPConnectTimeoutSecs = 30
 	}
-	for _, ns := range c.DNSUpstream {
-		if _, err := ParseUpstream(ns); err != nil {
-			return fmt.Errorf("dns_upstream %q: %w", ns, err)
+	if c.Exit == "" {
+		return fmt.Errorf("exit: none (socks5://host:port)")
+	}
+	if _, err := socks.Parse(c.Exit); err != nil {
+		return fmt.Errorf("exit: %w", err)
+	}
+	for i, p := range c.HostPorts {
+		if p == 0 || slices.Contains(c.HostPorts[:i], p) {
+			return fmt.Errorf("host_ports: %d (ports, each once)", p)
 		}
 	}
-	if c.Exit != "" {
-		if _, err := socks.Parse(c.Exit); err != nil {
-			return fmt.Errorf("exit: %w", err)
-		}
-		for _, ns := range c.DNSUpstream {
-			if u, _ := ParseUpstream(ns); u.Kind != "" {
-				continue
-			}
-			if _, err := netip.ParseAddrPort(ns); err != nil {
-				return fmt.Errorf("dns_upstream %q: an address and a port (with an exit)", ns)
-			}
-		}
+	if len(c.HostPorts) > 0 && c.HostIP == "" {
+		return fmt.Errorf("host_ports: no host_ip")
 	}
 	if t := c.Tree; t != nil {
 		g, err := netip.ParseAddr(t.GuestIP)

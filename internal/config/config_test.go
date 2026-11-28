@@ -3,13 +3,14 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
 const good = `{"subnet":"172.16.0.0/29","gateway_ip":"172.16.0.1","gateway_mac":"5a:94:ef:e4:0c:dd",
  "host_ip":"172.16.0.6","listen":{"vfkit":"unixgram:///r/gv.sock"},
- "rules":"netgw-rules.json","events":"network-events.jsonl","pid_file":"netgw.pid"}`
+ "exit":"socks5://u:p@127.0.0.1:1080","pid_file":"netgw.pid"}`
 
 func load(t *testing.T, s string) (*Config, error) {
 	t.Helper()
@@ -25,10 +26,8 @@ func TestFilesAreBesideTheConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{c.Rules, c.Events, c.PIDFile} {
-		if !filepath.IsAbs(p) {
-			t.Errorf("%s is relative", p)
-		}
+	if !filepath.IsAbs(c.PIDFile) {
+		t.Errorf("%s is relative", c.PIDFile)
 	}
 	if c.MTU != 1500 || c.TCPConnectTimeoutSecs != 30 {
 		t.Errorf("defaults: %+v", c)
@@ -43,11 +42,11 @@ func TestBadConfigsAreRefused(t *testing.T) {
 		"forward":    strings.Replace(good, `"listen"`, `"forwards":[{"host":"0.0.0.0:80","guest":"172.16.0.2:80"}],"listen"`, 1),
 		"forward to": strings.Replace(good, `"listen"`, `"forwards":[{"host":"127.0.0.1:80","guest":"10.0.0.2:80"}],"listen"`, 1),
 		"listen":     strings.Replace(good, `{"vfkit":"unixgram:///r/gv.sock"}`, `{}`, 1),
-		"rules":      strings.Replace(good, `"rules":"netgw-rules.json",`, ``, 1),
-		"unknown":    strings.Replace(good, `"subnet"`, `"surprise":1,"subnet"`, 1),
-		"exit":       strings.Replace(good, `"listen"`, `"exit":"http://127.0.0.1:8080","listen"`, 1),
-		"dns_upstream": strings.Replace(good, `"listen"`,
-			`"exit":"socks5://127.0.0.1:1080","dns_upstream":["dns.example:53"],"listen"`, 1),
+		"unknown":    strings.Replace(good, `"subnet"`, `"rules":"rules.json","subnet"`, 1),
+		"exit":       strings.Replace(good, `"socks5://u:p@127.0.0.1:1080"`, `"http://127.0.0.1:8080"`, 1),
+		"exit: none": strings.Replace(good, `"exit":"socks5://u:p@127.0.0.1:1080",`, ``, 1),
+		"host_ports": strings.Replace(good, `"listen"`, `"host_ports":[80,80],"listen"`, 1),
+		"no host_ip": strings.Replace(strings.Replace(good, `"host_ip":"172.16.0.6",`, ``, 1), `"listen"`, `"host_ports":[80],"listen"`, 1),
 	} {
 		if _, err := load(t, s); err == nil || (want != "unknown" && !strings.Contains(err.Error(), want)) {
 			t.Errorf("%s: %v", want, err)
@@ -56,7 +55,7 @@ func TestBadConfigsAreRefused(t *testing.T) {
 }
 
 func TestExit(t *testing.T) {
-	c, err := load(t, strings.Replace(good, `"listen"`, `"exit":"socks5://me:secret@127.0.0.1:1080","listen"`, 1))
+	c, err := load(t, strings.Replace(good, "u:p@", "me:secret@", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +63,25 @@ func TestExit(t *testing.T) {
 		t.Errorf("exit: %q", c.Exit)
 	}
 	// A bad exit's error does not repeat its password.
-	_, err = load(t, strings.Replace(good, `"listen"`, `"exit":"socks4://me:secret@127.0.0.1:1080","listen"`, 1))
+	_, err = load(t, strings.Replace(good, "socks5://u:p@", "socks4://me:secret@", 1))
 	if err == nil || strings.Contains(err.Error(), "secret") {
 		t.Errorf("error: %v", err)
+	}
+}
+
+func TestFloor(t *testing.T) {
+	c, err := load(t, strings.Replace(good, `"listen"`, `"host_ports":[8080,53],"listen"`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := c.Floor(); !slices.Equal(f.HostPorts, []uint16{8080, 53}) || !f.BlockHostAddrs {
+		t.Errorf("floor: %+v", f)
+	}
+	c, err = load(t, strings.Replace(good, `"listen"`, `"block_host_addrs":false,"listen"`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := c.Floor(); f.BlockHostAddrs || len(f.HostPorts) != 0 {
+		t.Errorf("floor: %+v", f)
 	}
 }

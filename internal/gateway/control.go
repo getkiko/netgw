@@ -23,9 +23,9 @@ import (
 //   - "lease <mac>": "ok <address>" when the gateway's DHCP has leased an
 //     address to that MAC address (how a host finds its guest's address),
 //     "no <why>" otherwise.
-//   - "upstream": "ok <mark>", the mark of the exit and the upstream
-//     resolvers in force (UpstreamMark): how who wrote a new configuration
-//     and sent SIGHUP learns that it was taken.
+//   - "mark": "ok <mark>", the mark of the exit and the floor's settings
+//     in force (Mark): how who wrote a new configuration and sent SIGHUP
+//     learns that it was taken.
 func (g *Gateway) ServeControl(ln net.Listener) {
 	for {
 		c, err := ln.Accept()
@@ -48,10 +48,10 @@ func (g *Gateway) probe(line string) string {
 	if mac, ok := strings.CutPrefix(line, "lease "); ok {
 		return g.lease(strings.TrimSpace(mac))
 	}
-	if line == "upstream" {
+	if line == "mark" {
 		g.reconf.Lock()
 		defer g.reconf.Unlock()
-		return "ok " + UpstreamMark(g.cfg.Exit, g.cfg.DNSUpstream)
+		return "ok " + Mark(g.cfg)
 	}
 	arg, ok := strings.CutPrefix(line, "probe ")
 	if !ok {

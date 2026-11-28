@@ -16,11 +16,14 @@
 // forwarders of this package (no NAT table, no ICMP forwarder, no HTTP
 // API; port forwards come from the configuration only), its DNS service is this package's filtering
 // resolver, and DHCP is optional.
+// Changes by Kiko Space: what the safety floor lets through goes to the
+// exit (a SOCKS5 server that applies the VM's rules), DNS included.
 
 // Package gateway is the Cua network gateway: a user-mode network (gVisor's
 // netstack, through gvisor-tap-vsock's switch, link and DHCP) for one VM,
-// where every connection the guest opens is checked against the rules
-// (policy package) before the gateway dials it from the host.
+// where every connection the guest opens is checked against the safety
+// floor (policy package) and then made through the exit (exit.go), which
+// applies the VM's own rules.
 package gateway
 
 import (
@@ -47,7 +50,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/events"
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
@@ -58,34 +60,35 @@ type Gateway struct {
 	cfg     *config.Config
 	stack   *stack.Stack
 	sw      *tap.Switch
-	rules   *policy.Store
-	events  *events.Sink
 	network policy.Network
-	conns   *registry
-	dns     *resolver
-	// The names the resolver answered for each address ([bindings]).
-	bound *bindings
+	// The safety floor in force; it can be changed while the gateway runs
+	// (reconfigure.go).
+	floor atomic.Pointer[policy.Floor]
+	conns *registry
+	dns   *resolver
+	// Refusals and failures, logged at most once in a while each.
+	said  *limiter
 	ports *forwarder.PortsForwarder
 	pool  *tap.IPPool
 	// The VM's tree (nil: none): its running members, by tree address.
 	tree *tree.Peers
-	// Where traffic to public addresses leaves (nil: the host's network).
-	// It can be changed while the gateway runs (reconfigure.go).
+	// Where every connection the floor lets through goes. It can be
+	// changed while the gateway runs (reconfigure.go).
 	exitp atomic.Pointer[socks.Proxy]
 	// Reconfigure, one at a time.
 	reconf sync.Mutex
 
-	// HostLoopback is where a connection to the host address goes when a
-	// rule allows it (127.0.0.1; tests change it).
+	// HostLoopback is where a connection to the host address goes on a
+	// host port (127.0.0.1; tests change it).
 	HostLoopback netip.Addr
 
 	dialTimeout time.Duration
 }
 
-// New builds the network of cfg. The rules are checked on every new
-// connection; a change of rules also closes the open connections they no
-// longer allow.
-func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, error) {
+// New builds the network of cfg. The floor is checked on every new
+// connection; a change of it (Reconfigure) also closes the open
+// connections it no longer allows.
+func New(cfg *config.Config) (*Gateway, error) {
 	subnet := netip.MustParsePrefix(cfg.Subnet)
 	pool, err := tap.NewIPPool(cfg.Subnet)
 	if err != nil {
@@ -156,18 +159,16 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	s.SetRouteTable([]tcpip.Route{{Destination: sub, NIC: 1}})
 
 	g := &Gateway{
-		cfg:    cfg,
-		stack:  s,
-		sw:     sw,
-		rules:  rules,
-		events: sink,
+		cfg:   cfg,
+		stack: s,
+		sw:    sw,
 		network: policy.Network{
 			Subnet:    subnet.Masked(),
 			HostIP:    hostIP,
 			HostAddrs: hostAddrs(),
 		},
 		conns:        newRegistry(),
-		bound:        newBindings(),
+		said:         newLimiter(10*time.Second, 256),
 		pool:         pool,
 		HostLoopback: netip.MustParseAddr("127.0.0.1"),
 		dialTimeout:  time.Duration(cfg.TCPConnectTimeoutSecs) * time.Second,
@@ -175,16 +176,14 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	if cfg.Tree != nil {
 		g.tree = tree.Open(cfg.Tree.Peers)
 	}
-	if cfg.Exit != "" {
-		p, err := socks.Parse(cfg.Exit)
-		if err != nil {
-			return nil, fmt.Errorf("exit: %w", err)
-		}
-		g.exitp.Store(p)
+	p, err := socks.Parse(cfg.Exit)
+	if err != nil {
+		return nil, fmt.Errorf("exit: %w", err)
 	}
+	g.exitp.Store(p)
+	g.floor.Store(cfg.Floor())
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)
-	rules.OnChange(g.recheck)
 
 	if g.dns, err = newResolver(g); err != nil {
 		return nil, fmt.Errorf("dns: %w", err)
@@ -273,22 +272,45 @@ func (g *Gateway) AcceptQemu(ctx context.Context, conn net.Conn) error {
 	return g.sw.Accept(ctx, conn, types.QemuProtocol)
 }
 
-// decide is the rules' answer, with an event when they refuse.
+// decide is the floor's answer, logged when it refuses.
 func (g *Gateway) decide(proto policy.Proto, dst netip.Addr, port uint16) policy.Verdict {
-	v := g.rules.Current().DecideNamed(&g.network, proto, dst, port, g.bound.names(dst))
+	v := g.floor.Load().Decide(&g.network, proto, dst, port)
 	if !v.Accept {
-		g.events.Emit(events.Blocked, v.Reason, string(proto), netip.AddrPortFrom(dst, port))
-		log.Debugf("refused %s %s: %s", proto, netip.AddrPortFrom(dst, port), v.Reason)
+		g.refused(v.Reason, proto, netip.AddrPortFrom(dst, port))
 	}
 	return v
 }
 
-// recheck closes the open connections the new rules refuse.
-func (g *Gateway) recheck(f *policy.File) {
+// refused logs a refused connection, once in a while for each destination
+// and reason.
+func (g *Gateway) refused(reason string, proto policy.Proto, dst netip.AddrPort) {
+	if g.said.allow("refused " + reason + " " + string(proto) + " " + dst.String()) {
+		log.Infof("refused %s %s: %s", proto, dst, reason)
+	}
+}
+
+// staleFloor reports whether a connection decided with verdict v, and
+// known to the registry by now, is one the floor in force decides
+// otherwise: Reconfigure stores the new floor before it rechecks what the
+// registry holds, so a connection registered after that is seen here.
+func (g *Gateway) staleFloor(proto policy.Proto, dst netip.Addr, port uint16, v policy.Verdict) bool {
+	now := g.floor.Load().Decide(&g.network, proto, dst, port)
+	return !now.Accept || now.ToHostLoopback != v.ToHostLoopback
+}
+
+// recheck closes the open connections the floor in force refuses, or
+// that would now go another way (to the host's loopback or to the exit).
+func (g *Gateway) recheck() {
+	f := g.floor.Load()
 	for _, c := range g.conns.snapshot() {
-		v := f.DecideNamed(&g.network, c.proto, c.dst, c.port, g.bound.names(c.dst))
-		if !v.Accept {
-			g.events.Emit(events.Blocked, v.Reason, string(c.proto), netip.AddrPortFrom(c.dst, c.port))
+		if c.tree {
+			continue
+		}
+		v := f.Decide(&g.network, c.proto, c.dst, c.port)
+		if !v.Accept || v.ToHostLoopback != c.toHost {
+			if !v.Accept {
+				g.refused(v.Reason, c.proto, netip.AddrPortFrom(c.dst, c.port))
+			}
 			c.close()
 		}
 	}
