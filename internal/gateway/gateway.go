@@ -18,7 +18,10 @@
 // optional.
 // Changes by Kiko Space: what the safety floor lets through goes to the
 // exit (a SOCKS5 server that applies the VM's rules), the guest's DNS to
-// the gateway's address included: the gateway has no DNS service.
+// the gateway's address included: the gateway has no DNS service. Building
+// the network is apart from serving it (serve.go), and the published ports
+// are the gateway's own (forwards.go), so that a new gateway can take the
+// sockets of a running one over (handover.go).
 
 // Package gateway is the Cua network gateway: a user-mode network (gVisor's
 // netstack, through gvisor-tap-vsock's switch, link and DHCP) for one VM,
@@ -28,7 +31,6 @@
 package gateway
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -37,7 +39,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	log "github.com/sirupsen/logrus"
@@ -64,14 +65,16 @@ type Gateway struct {
 	floor atomic.Pointer[policy.Floor]
 	conns *registry
 	// Refusals and failures, logged at most once in a while each.
-	said  *limiter
-	ports *forwarder.PortsForwarder
-	pool  *tap.IPPool
+	said *limiter
+	pool *tap.IPPool
 	// Where every connection the floor lets through goes. It can be
 	// changed while the gateway runs (reconfigure.go).
 	exitp atomic.Pointer[socks.Proxy]
 	// Reconfigure, one at a time.
 	reconf sync.Mutex
+
+	// Version is the gateway's version (the control socket's "version").
+	Version string
 
 	// HostLoopback is where a connection to the host address goes on a
 	// host port (127.0.0.1; tests change it).
@@ -80,7 +83,7 @@ type Gateway struct {
 	dialTimeout time.Duration
 }
 
-// New builds the network of cfg. The floor is checked on every new
+// New builds the network of cfg; Start serves it (serve.go). The floor is checked on every new
 // connection; a change of it (Reconfigure) also closes the open
 // connections it no longer allows.
 func New(cfg *config.Config) (*Gateway, error) {
@@ -169,14 +172,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 	// reaches the forwarders, and the exit)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)
 
-	if len(cfg.Forwards) > 0 {
-		g.ports = forwarder.NewPortsForwarder(s)
-		for _, f := range cfg.Forwards {
-			if err := g.ports.Expose(types.TCP, f.Host, f.Guest); err != nil {
-				return nil, fmt.Errorf("forward %s: %w", f.Host, err)
-			}
-		}
-	}
 	if cfg.DHCP {
 		srv, err := newDHCPServer(&types.Configuration{
 			MTU:               cfg.MTU,
@@ -195,19 +190,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 		}()
 	}
 	return g, nil
-}
-
-// Close stops the published ports.
-func (g *Gateway) Close() error {
-	if g.ports != nil {
-		return g.ports.Close()
-	}
-	return nil
-}
-
-// AcceptVfkit serves a Virtualization.framework file-handle device.
-func (g *Gateway) AcceptVfkit(ctx context.Context, conn net.Conn) error {
-	return g.sw.Accept(ctx, conn, types.VfkitProtocol)
 }
 
 // decide is the floor's answer, logged when it refuses.

@@ -1,9 +1,7 @@
 package gateway
 
 import (
-	"bufio"
 	"context"
-	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -14,8 +12,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 )
 
-// ServeControl answers on ln until it closes, one request line per
-// connection:
+// probe answers one request line of the control socket (Server):
 //
 //   - "probe <guest address>:<port>": "ok" when the gateway can open a TCP
 //     connection to that port in the guest (readiness of a published port),
@@ -26,27 +23,15 @@ import (
 //   - "mark": "ok <mark>", the mark of the exit and the floor's settings
 //     in force (Mark): how who wrote a new configuration and sent SIGHUP
 //     learns that it was taken.
-func (g *Gateway) ServeControl(ln net.Listener) {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go func() {
-			defer c.Close()
-			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-			line, err := bufio.NewReader(c).ReadString('\n')
-			if err != nil {
-				return
-			}
-			fmt.Fprintln(c, g.probe(strings.TrimSpace(line)))
-		}()
-	}
-}
-
+//   - "version": "ok <version>", the gateway's version.
+//
+// ("handover 1" is the Server's: handover.go.)
 func (g *Gateway) probe(line string) string {
 	if mac, ok := strings.CutPrefix(line, "lease "); ok {
 		return g.lease(strings.TrimSpace(mac))
+	}
+	if line == "version" {
+		return "ok " + g.Version
 	}
 	if line == "mark" {
 		g.reconf.Lock()

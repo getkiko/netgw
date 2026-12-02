@@ -22,16 +22,11 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
-	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
-	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
+	"github.com/trycua/cua/libs/cua/netgw/internal/fakevm"
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks/sockstest"
 )
 
@@ -136,26 +131,7 @@ func itoa(p uint16) string { return strconv.Itoa(int(p)) }
 // guestStack is a guest at 172.16.0.2/29 behind the gateway, speaking
 // QEMU's stream protocol (a 32-bit length, then an Ethernet frame).
 func guestStack(t *testing.T, ctx context.Context, conn net.Conn) *stack.Stack {
-	mac, _ := net.ParseMAC(guestMAC)
-	ch := channel.New(256, 1500, tcpip.LinkAddress(mac))
-	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
-	})
-	if err := s.CreateNIC(1, ethernet.New(ch)); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFrom4(netip.MustParseAddr(guestIP).As4()).WithPrefix(),
-	}, stack.AddressProperties{}); err != nil {
-		t.Fatal(err)
-	}
-	s.SetRouteTable([]tcpip.Route{{
-		Destination: header.IPv4EmptySubnet,
-		Gateway:     tcpip.AddrFrom4(netip.MustParseAddr(gwIP).As4()),
-		NIC:         1,
-	}})
+	s, ch := fakevm.Stack(t, guestMAC, guestIP, gwIP)
 	go func() {
 		for {
 			pkt := ch.ReadContext(ctx)
@@ -594,7 +570,11 @@ func TestForwardsReachTheGuest(t *testing.T) {
 		c.Forwards = []config.Forward{{Host: "127.0.0.1:" + strconv.Itoa(hostPort), Guest: guestIP + ":8080"}}
 		c.StaticLeases = map[string]string{guestIP: guestMAC}
 	})
-	t.Cleanup(func() { h.gw.Close() })
+	srv, err := h.gw.Start(Endpoints{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Wait(canceled()) })
 	gl, err := gonet.ListenTCP(h.guest, tcpip.FullAddress{NIC: 1, Port: 8080}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)
@@ -631,4 +611,11 @@ func TestForwardsReachTheGuest(t *testing.T) {
 	}
 	defer c.Close()
 	roundTrip(t, c)
+}
+
+// canceled is a context that has ended (a server's Wait returns at once).
+func canceled() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
 }

@@ -43,9 +43,9 @@ type Config struct {
 	// do not apply to them.
 	Forwards []Forward `json:"forwards,omitempty"`
 	// Control, when set (unix://<path> or tcp://127.0.0.1:<port>), answers
-	// "probe <guest address>:<port>" with "ok" when the gateway can open a
-	// TCP connection to that guest port (readiness checks of published
-	// ports), "no <why>" otherwise.
+	// requests such as "probe <guest address>:<port>" (gateway/control.go)
+	// and, a unix socket, hands the gateway's sockets to a new gateway
+	// (gateway/handover.go).
 	Control string `json:"control,omitempty"`
 	// Listen is where the VM's network device connects.
 	Listen Listen `json:"listen"`

@@ -5,10 +5,17 @@
 // the VM's own rules (in Kiko Space the VM's inbound of Kiko's core).
 //
 //	cua-netgw -config gateway.json
+//	cua-netgw -takeover -config gateway.json
 //
 // The configuration is written by Kiko Space (internal/netgw). SIGHUP reads
 // it again for its exit, host ports and block_host_addrs
 // (gateway.Reconfigure); the rest of it counts at the start only.
+//
+// -takeover takes the sockets of the gateway that runs with this
+// configuration over (gateway/handover.go): the VM's network goes on
+// without its restart, served by this one. Should the running gateway not
+// hand them over, this one exits with an error and the running one goes
+// on as it was.
 //
 // Built on gvisor-tap-vsock (Apache-2.0); see NOTICE.
 package main
@@ -18,6 +25,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
@@ -26,7 +34,6 @@ import (
 
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
 	"github.com/trycua/cua/libs/cua/netgw/internal/gateway"
@@ -44,6 +51,7 @@ func main() {
 
 func run() error {
 	cfgPath := flag.String("config", "", "the gateway's configuration (JSON)")
+	takeover := flag.Bool("takeover", false, "take the sockets of the gateway running with this configuration over")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -71,10 +79,51 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	log.Infof("exit: %s", gw.Exit())
-	defer gw.Close()
+	gw.Version = version
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	var ep gateway.Endpoints
+	var took *gateway.Takeover
+	if *takeover {
+		// nothing of the running gateway's is removed should this fail
+		if took, err = gw.TakeOver(); err != nil {
+			return fmt.Errorf("takeover: %w", err)
+		}
+		ep = took.Endpoints
+	} else if ep, err = listen(cfg); err != nil {
+		return err
+	}
+	files := []string{endpointPath(cfg.Listen.Vfkit, "unixgram"), endpointPath(cfg.Control, "unix"), cfg.PIDFile}
+	remove := func() {
+		for _, p := range files {
+			if p != "" {
+				os.Remove(p)
+			}
+		}
+	}
+	srv, err := gw.Start(ep)
+	if err != nil {
+		if took != nil {
+			// the running gateway takes its sockets back
+			took.Abandon()
+		} else {
+			ep.Vfkit.Close()
+			if ep.Control != nil {
+				ep.Control.Close()
+			}
+			remove()
+		}
+		return err
+	}
+	if took != nil {
+		if err := took.Serving(); err != nil {
+			log.Warnf("takeover: the old gateway was not told: %v", err)
+		}
+		log.Infof("took over from cua-netgw %s (process %d): cua-netgw %s serves the VM's network", took.FromVersion, took.FromPID, version)
+	}
+	log.Infof("exit: %s", gw.Exit())
+
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
@@ -89,63 +138,65 @@ func run() error {
 		}
 	}()
 
-	g, ctx := errgroup.WithContext(ctx)
-	if cfg.Listen.Vfkit != "" {
-		conn, err := transport.ListenUnixgram(cfg.Listen.Vfkit)
-		if err != nil {
-			return fmt.Errorf("listen %s: %w", cfg.Listen.Vfkit, err)
-		}
-		g.Go(func() error {
-			<-ctx.Done()
-			conn.Close()
-			if u, err := url.Parse(cfg.Listen.Vfkit); err == nil {
-				os.Remove(u.Path)
-			}
-			return nil
-		})
-		g.Go(func() error {
-			vf, err := transport.AcceptVfkit(conn)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return fmt.Errorf("vfkit: %w", err)
-			}
-			if err := gw.AcceptVfkit(ctx, vf); err != nil && ctx.Err() == nil {
-				log.Warnf("vfkit connection ended: %v", err)
-			}
-			// The VM is gone: so is its network.
-			return errVMGone
-		})
-	}
-	if cfg.Control != "" {
-		ln, err := transport.Listen(cfg.Control)
-		if err != nil {
-			return fmt.Errorf("listen %s: %w", cfg.Control, err)
-		}
-		go gw.ServeControl(ln)
-		defer func() {
-			ln.Close()
-			if u, err := url.Parse(cfg.Control); err == nil && u.Scheme == "unix" {
-				os.Remove(u.Path)
-			}
-		}()
-	}
-	// The pid file says the gateway listens (cua waits for it).
+	// The pid file says the gateway listens (cua waits for it); after a
+	// takeover it names this one.
 	if cfg.PIDFile != "" {
 		tmp := cfg.PIDFile + ".tmp"
-		if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		if err == nil {
+			err = os.Rename(tmp, cfg.PIDFile)
+		}
+		if err != nil && took == nil {
+			cancel()
+			srv.Wait(ctx)
+			remove()
 			return fmt.Errorf("pid file: %w", err)
 		}
-		if err := os.Rename(tmp, cfg.PIDFile); err != nil {
-			return fmt.Errorf("pid file: %w", err)
+		if err != nil {
+			// (the VM's network goes on all the same)
+			log.Errorf("pid file: %v", err)
 		}
-		defer os.Remove(cfg.PIDFile)
 	}
-	if err := g.Wait(); err != nil && !errors.Is(err, errVMGone) {
-		return err
+	switch srv.Wait(ctx) {
+	case gateway.HandedOver:
+		// the sockets and the pid file are the new gateway's
+		return nil
+	case gateway.VMGone:
+		// The VM is gone: so is its network.
 	}
+	remove()
 	return nil
 }
 
-var errVMGone = errors.New("the VM disconnected")
+// listen opens the endpoints of cfg anew.
+func listen(cfg *config.Config) (gateway.Endpoints, error) {
+	var ep gateway.Endpoints
+	conn, err := transport.ListenUnixgram(cfg.Listen.Vfkit)
+	if err != nil {
+		return ep, fmt.Errorf("listen %s: %w", cfg.Listen.Vfkit, err)
+	}
+	uc, ok := any(conn).(*net.UnixConn)
+	if !ok {
+		conn.Close()
+		return ep, fmt.Errorf("listen %s: not a unix socket", cfg.Listen.Vfkit)
+	}
+	ep.Vfkit = uc
+	if cfg.Control != "" {
+		ln, err := transport.Listen(cfg.Control)
+		if err != nil {
+			conn.Close()
+			os.Remove(endpointPath(cfg.Listen.Vfkit, "unixgram"))
+			return ep, fmt.Errorf("listen %s: %w", cfg.Control, err)
+		}
+		ep.Control = ln
+	}
+	return ep, nil
+}
+
+// endpointPath is the socket file of a unix endpoint URL of scheme.
+func endpointPath(endpoint, scheme string) string {
+	if u, err := url.Parse(endpoint); err == nil && u.Scheme == scheme {
+		return u.Path
+	}
+	return ""
+}
