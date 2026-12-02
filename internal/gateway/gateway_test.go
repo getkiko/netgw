@@ -589,7 +589,7 @@ func TestTheWay(t *testing.T) {
 		"another in the subnet": {tcpTo(guestIP, "172.16.0.3", 80), toStack},
 		"multicast":             {udpPacket(guestIP, "224.0.0.251", 5353, 5353, nil), toStack},
 	} {
-		if got := h.gw.way(c.ip); got != c.want {
+		if got, _ := h.gw.way(c.ip); got != c.want {
 			t.Errorf("%s: %d, want %d", name, got, c.want)
 		}
 	}
@@ -795,4 +795,57 @@ func canceled() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	return ctx
+}
+
+// An exit that takes the connection and says nothing: halting the peer
+// ends the wait for its hello at once.
+func TestHaltDuringTheHello(t *testing.T) {
+	path := filepath.Join(shortDir(t), "mute.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	cfg := &config.Config{Subnet: "172.16.0.0/29", GatewayIP: gwIP, GatewayMAC: gwMAC,
+		StaticLeases: map[string]string{guestIP: guestMAC}, Listen: config.Listen{Vfkit: "unixgram://unused"},
+		Exit: "unix://" + path}
+	if err := cfg.Check(); err != nil {
+		t.Fatal(err)
+	}
+	gw, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.kiko.start()
+	c := <-accepted
+	defer c.Close()
+	start := time.Now()
+	gw.Close()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("halt took %v", d)
+	}
+}
+
+// A packet of the guest goes to the exit without the link's padding.
+func TestTheWayTrims(t *testing.T) {
+	h := newHarness(t, nil)
+	ip := append(udpPacket(guestIP, publicIP, 1000, 443, []byte("x")), 0, 0, 0, 0)
+	if w, n := h.gw.way(ip); w != toExit || n != len(ip)-4 {
+		t.Fatalf("%d %d", w, n)
+	}
+	short := udpPacket(guestIP, publicIP, 1000, 443, []byte("x"))
+	binary.BigEndian.PutUint16(short[2:4], uint16(len(short)+10))
+	if w, _ := h.gw.way(short); w != dropped {
+		t.Fatalf("a packet shorter than it says: %d", w)
+	}
 }

@@ -70,8 +70,15 @@ type device interface {
 type filter struct {
 	g    *Gateway
 	link device
-	// Counted for the tests and the log.
-	toExit, dropped, fromExit, refusedFromExit atomic.Uint64
+	// Counted for the tests and the log (each on its own cache line: the
+	// guest's side and the exit's count at once).
+	toExit, dropped, fromExit, refusedFromExit counter
+}
+
+// counter is a count alone on its cache line.
+type counter struct {
+	atomic.Uint64
+	_ [56]byte
 }
 
 func (f *filter) LinkAddress() tcpip.LinkAddress { return f.link.LinkAddress() }
@@ -94,11 +101,13 @@ func (f *filter) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt 
 		f.dropped.Add(1)
 		return
 	}
-	switch f.g.way(ip) {
+	w, n := f.g.way(ip)
+	switch w {
 	case toStack:
 		f.link.DeliverNetworkPacket(protocol, pkt)
 	case toExit:
-		if f.g.kiko.send(ip) {
+		// (without the link's padding)
+		if f.g.kiko.send(ip[:n]) {
 			f.toExit.Add(1)
 		} else {
 			f.dropped.Add(1)
@@ -109,15 +118,23 @@ func (f *filter) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt 
 }
 
 // way says where the IPv4 packet ip from the guest goes (the table
-// above). It does not allocate.
-func (g *Gateway) way(ip []byte) way {
+// above), and its length (its header's total length: a frame of the link
+// may have padding after it). It does not allocate.
+func (g *Gateway) way(ip []byte) (way, int) {
 	if len(ip) < header.IPv4MinimumSize || ip[0]>>4 != 4 {
-		return dropped
+		return dropped, 0
 	}
 	ihl := int(ip[0]&0x0f) * 4
-	if ihl < header.IPv4MinimumSize || len(ip) < ihl {
-		return dropped
+	total := int(binary.BigEndian.Uint16(ip[2:4]))
+	if ihl < header.IPv4MinimumSize || total < ihl || len(ip) < total {
+		return dropped, 0
 	}
+	ip = ip[:total]
+	w := g.wayOf(ip, ihl)
+	return w, total
+}
+
+func (g *Gateway) wayOf(ip []byte, ihl int) way {
 	src := [4]byte(ip[12:16])
 	dst := [4]byte(ip[16:20])
 	if dst == [4]byte{255, 255, 255, 255} || dst == g.broadcast {
@@ -169,9 +186,12 @@ func (g *Gateway) leased(ip [4]byte) bool {
 	return false
 }
 
-// toGuest sends the IP packet ip from the exit to the guest it is for,
-// when it is one the gateway takes (above); it reports whether it did.
-func (g *Gateway) toGuest(ip []byte) bool {
+// toGuest sends the IP packet from the exit in frame, after room for an
+// Ethernet header (frame[header.EthernetMinimumSize:]), to the guest it is
+// for, when it is one the gateway takes (above); it reports whether it
+// did. The header is written in frame's room.
+func (g *Gateway) toGuest(frame []byte) bool {
+	ip := frame[header.EthernetMinimumSize:]
 	if len(ip) < header.IPv4MinimumSize || ip[0]>>4 != 4 || len(ip) > g.cfg.MTU {
 		g.filter.refusedFromExit.Add(1)
 		return false
@@ -183,6 +203,7 @@ func (g *Gateway) toGuest(ip []byte) bool {
 		return false
 	}
 	ip = ip[:total]
+	frame = frame[:header.EthernetMinimumSize+total]
 	dst := [4]byte(ip[16:20])
 	var mac tcpip.LinkAddress
 	for i := range g.leases {
@@ -194,13 +215,11 @@ func (g *Gateway) toGuest(ip []byte) bool {
 		g.filter.refusedFromExit.Add(1)
 		return false
 	}
-	frame := make([]byte, header.EthernetMinimumSize+len(ip))
 	header.Ethernet(frame).Encode(&header.EthernetFields{
 		Type:    header.IPv4ProtocolNumber,
 		SrcAddr: g.filter.LinkAddress(),
 		DstAddr: mac,
 	})
-	copy(frame[header.EthernetMinimumSize:], ip)
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
 	g.sw.DeliverNetworkPacket(header.IPv4ProtocolNumber, pkt)
 	pkt.DecRef()

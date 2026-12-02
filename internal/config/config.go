@@ -34,7 +34,9 @@ type Config struct {
 	// DHCP hands out addresses in Subnet (guests that ask, such as
 	// Windows and macOS VMs).
 	DHCP bool `json:"dhcp,omitempty"`
-	// StaticLeases are DHCP leases: address -> MAC address.
+	// StaticLeases are DHCP leases: address -> MAC address. They are the
+	// addresses the guest may send from, and those the exit's packets may
+	// go to (gateway/filter.go): a guest without one has no way out.
 	StaticLeases map[string]string `json:"static_leases,omitempty"`
 	// Forwards publish guest ports on the host: connections to Host (an
 	// address and port on the host's loopback) are carried to Guest (an

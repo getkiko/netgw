@@ -5,7 +5,8 @@ package gateway
 // hello ("KPKT" and the version, 1), and then each way each IP packet is a
 // frame: its length (2 bytes, big-endian) and the packet. The inbound
 // serves one peer: the last that said its hello. A connection that ends
-// is made again, after 50 ms and then up to a second between tries;
+// is made again at once when it served a second or more, else (and a
+// connection that fails) after 50 ms and then up to a second between tries;
 // meanwhile the guest's packets to the exit are dropped, as a link drops
 // them (its connections time out or are retried; the inbound's own state
 // is its own). Packets wait in a queue of their own; when it is full they
@@ -14,6 +15,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -23,6 +25,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 const (
@@ -132,7 +135,22 @@ func (p *kikoPeer) setPath(path string) {
 
 func (p *kikoPeer) run(stop, stopped chan struct{}) {
 	defer close(stopped)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-stop
+		cancel()
+	}()
 	wait := kikoRetryMin
+	pause := func() bool {
+		select {
+		case <-stop:
+			return false
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, kikoRetryMax)
+		return true
+	}
 	for {
 		select {
 		case <-stop:
@@ -140,66 +158,107 @@ func (p *kikoPeer) run(stop, stopped chan struct{}) {
 		default:
 		}
 		path := *p.path.Load()
-		c, err := p.dial(path)
+		c, err := p.dial(ctx, stop, path)
+		if err == nil && *p.path.Load() != path {
+			// setPath meanwhile: the new path at once
+			p.drop(c)
+			continue
+		}
 		if err == nil {
-			p.mu.Lock()
-			if p.stop != stop {
-				// halted meanwhile
-				p.mu.Unlock()
-				c.Close()
-				return
-			}
-			p.conn = c
-			p.mu.Unlock()
 			p.connects.Add(1)
-			wait = kikoRetryMin
 			log.Infof("exit: connected to %s", path)
+			began := time.Now()
 			err = p.serve(c, stop)
-			p.mu.Lock()
-			p.conn = nil
-			p.mu.Unlock()
+			p.drop(c)
 			select {
 			case <-stop:
 				return
 			default:
 			}
 			log.Warnf("exit %s: the connection ended (%v): connecting again", path, err)
+			if time.Since(began) >= time.Second {
+				// it served: again at once
+				wait = kikoRetryMin
+				continue
+			}
+			// one that ends at once (another peer taking the exit, say)
+			// is not made again at once
+			if !pause() {
+				return
+			}
 			continue
+		}
+		if errors.Is(err, errHalted) {
+			return
 		}
 		if p.g.said.allow("exit dial " + err.Error()) {
 			log.Warnf("exit %s: %v (the guest's packets to it are dropped until it answers)", path, err)
 		}
-		select {
-		case <-stop:
+		if !pause() {
 			return
-		case <-time.After(wait):
 		}
-		wait = min(wait*2, kikoRetryMax)
 	}
 }
 
-// dial connects to the exit at path and says the hellos.
-func (p *kikoPeer) dial(path string) (net.Conn, error) {
-	c, err := net.DialTimeout("unix", path, kikoHelloTimeout)
+// errHalted: halt came during a dial.
+var errHalted = errors.New("halted")
+
+// drop forgets the connection c (closed).
+func (p *kikoPeer) drop(c net.Conn) {
+	c.Close()
+	p.mu.Lock()
+	if p.conn == c {
+		p.conn = nil
+	}
+	p.mu.Unlock()
+}
+
+// dial connects to the exit at path and says the hellos; the connection
+// is the peer's from its making on, so that halt (or setPath) ends it
+// during the hellos too.
+func (p *kikoPeer) dial(ctx context.Context, stop chan struct{}, path string) (net.Conn, error) {
+	var d net.Dialer
+	dctx, cancel := context.WithTimeout(ctx, kikoHelloTimeout)
+	defer cancel()
+	c, err := d.DialContext(dctx, "unix", path)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, errHalted
+		}
 		return nil, err
 	}
+	p.mu.Lock()
+	if p.stop != stop {
+		// halted meanwhile
+		p.mu.Unlock()
+		c.Close()
+		return nil, errHalted
+	}
+	p.conn = c
+	p.mu.Unlock()
 	_ = c.SetDeadline(time.Now().Add(kikoHelloTimeout))
 	if _, err := c.Write(kikoHello); err != nil {
-		c.Close()
-		return nil, err
+		p.drop(c)
+		return nil, p.why(ctx, err)
 	}
 	got := make([]byte, len(kikoHello))
 	if _, err := io.ReadFull(c, got); err != nil {
-		c.Close()
-		return nil, err
+		p.drop(c)
+		return nil, p.why(ctx, err)
 	}
 	if !bytes.Equal(got, kikoHello) {
-		c.Close()
+		p.drop(c)
 		return nil, errors.New("not a packet inbound of version 1")
 	}
 	_ = c.SetDeadline(time.Time{})
 	return c, nil
+}
+
+func (p *kikoPeer) why(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return errHalted
+	}
+	return err
 }
 
 // serve carries the packets both ways on c until it ends or stop.
@@ -215,18 +274,19 @@ func (p *kikoPeer) serve(c net.Conn, stop chan struct{}) error {
 	go func() {
 		r := bufio.NewReaderSize(c, 64<<10)
 		var n [2]byte
-		buf := make([]byte, 0xffff)
+		// room for the Ethernet header before each packet (toGuest)
+		buf := make([]byte, header.EthernetMinimumSize+0xffff)
 		for {
 			if _, err := io.ReadFull(r, n[:]); err != nil {
 				readErr <- err
 				return
 			}
-			ip := buf[:binary.BigEndian.Uint16(n[:])]
-			if _, err := io.ReadFull(r, ip); err != nil {
+			frame := buf[:header.EthernetMinimumSize+int(binary.BigEndian.Uint16(n[:]))]
+			if _, err := io.ReadFull(r, frame[header.EthernetMinimumSize:]); err != nil {
 				readErr <- err
 				return
 			}
-			p.g.toGuest(ip)
+			p.g.toGuest(frame)
 		}
 	}()
 	w := bufio.NewWriterSize(c, 64<<10)
