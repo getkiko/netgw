@@ -58,7 +58,8 @@ type kikoPeer struct {
 	// stop ends the connection's loop (nil: not running); stopped closes
 	// once it ended
 	stop, stopped chan struct{}
-	// conn is the connection now (kick ends it: a new path)
+	// conn is the connection now, from its dial on (halt and setPath
+	// close it)
 	conn net.Conn
 
 	// connects counts the connections made (tests).

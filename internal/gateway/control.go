@@ -24,6 +24,8 @@ import (
 //     in force (Mark): how who wrote a new configuration and sent SIGHUP
 //     learns that it was taken.
 //   - "version": "ok <version>", the gateway's version.
+//   - "exit": "ok <exit>", the exit in force (unix://<path>; it says no
+//     secret).
 //
 // ("handover 1" is the Server's: handover.go.)
 func (g *Gateway) probe(line string) string {
@@ -32,6 +34,9 @@ func (g *Gateway) probe(line string) string {
 	}
 	if line == "version" {
 		return "ok " + g.Version
+	}
+	if line == "exit" {
+		return "ok " + g.Exit()
 	}
 	if line == "mark" {
 		g.reconf.Lock()

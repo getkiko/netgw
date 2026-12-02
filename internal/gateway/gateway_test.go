@@ -655,6 +655,9 @@ func TestTheExitIsChangedWhileRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer host.Close()
+	if got := h.gw.probe("exit"); got != "ok unix://"+h.kiko.Path {
+		t.Fatalf("exit: %s", got)
+	}
 	mark := h.gw.probe("mark")
 	if mark != "ok "+Mark(h.cfg) {
 		t.Fatalf("the mark: %s", mark)
@@ -667,6 +670,9 @@ func TestTheExitIsChangedWhileRunning(t *testing.T) {
 	}
 	if got := h.gw.probe("mark"); got == mark {
 		t.Fatalf("the mark stayed %s", got)
+	}
+	if got := h.gw.probe("exit"); got != "ok unix://"+b.Path {
+		t.Fatalf("exit: %s", got)
 	}
 	for end := time.Now().Add(5 * time.Second); !b.Live(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {

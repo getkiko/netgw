@@ -75,10 +75,11 @@ type filter struct {
 	toExit, dropped, fromExit, refusedFromExit counter
 }
 
-// counter is a count alone on its cache line.
+// counter is a count alone on its cache line (128 bytes on Apple
+// silicon).
 type counter struct {
 	atomic.Uint64
-	_ [56]byte
+	_ [120]byte
 }
 
 func (f *filter) LinkAddress() tcpip.LinkAddress { return f.link.LinkAddress() }
