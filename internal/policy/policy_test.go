@@ -76,26 +76,24 @@ func TestTheHostsOwnAddresses(t *testing.T) {
 	}
 }
 
-func TestStripAnswer(t *testing.T) {
-	f := &Floor{HostPorts: []uint16{80}, BlockHostAddrs: true}
-	for dst, reason := range map[string]string{
-		"127.0.0.1":       ReasonLoopback,
-		"169.254.169.254": ReasonMetadata,
-		"224.0.0.1":       ReasonMulticast,
-		"172.16.0.6":      ReasonHostLoopback,
-		"172.16.0.2":      ReasonGateway,
-		"192.168.1.20":    ReasonHostAddress,
-	} {
-		if strip, why := f.StripAnswer(testNet, a(dst)); !strip || why != reason {
-			t.Errorf("%s: %v %s, want stripped for %s", dst, strip, why, reason)
+// The guest's DNS at the gateway's address goes to the exit; every other
+// port of it, and port 53 elsewhere in the subnet, stays refused.
+func TestTheGatewaysDNSGoesToTheExit(t *testing.T) {
+	n := *testNet
+	n.GatewayIP = a("172.16.0.1")
+	f := &Floor{}
+	for _, proto := range []Proto{TCP, UDP} {
+		if v := f.Decide(&n, proto, a("172.16.0.1"), 53); !v.Accept || v.ToHostLoopback {
+			t.Errorf("%s gateway:53: %+v", proto, v)
+		}
+		for dst, port := range map[string]uint16{"172.16.0.1": 80, "172.16.0.3": 53} {
+			if v := f.Decide(&n, proto, a(dst), port); v.Accept || v.Reason != ReasonGateway {
+				t.Errorf("%s %s:%d: %+v", proto, dst, port, v)
+			}
 		}
 	}
-	for _, dst := range []string{"93.184.216.34", "10.0.0.7", "::ffff:93.184.216.34"} {
-		if strip, why := f.StripAnswer(testNet, a(dst)); strip {
-			t.Errorf("%s stripped: %s", dst, why)
-		}
-	}
-	if strip, _ := (&Floor{}).StripAnswer(testNet, a("192.168.1.20")); strip {
-		t.Error("the host's address stripped with block_host_addrs off")
+	// without a gateway address in the network: refused as before
+	if v := f.Decide(testNet, UDP, a("172.16.0.1"), 53); v.Accept {
+		t.Errorf("no gateway address: %+v", v)
 	}
 }

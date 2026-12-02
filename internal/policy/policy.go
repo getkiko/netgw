@@ -2,17 +2,19 @@
 // connection a guest opens, whatever the rest of the way decides.
 //
 // Everything the floor lets through is handed to the exit (a SOCKS5 server,
-// in Kiko Space the VM's sing-box), which applies the VM's own rules
-// (presets, the local network, domain rules), resolves the names and picks
-// the way out. The floor is what must hold even when that exit is
-// misconfigured, so it is kept outside of it:
+// in Kiko Space the VM's inbound of Kiko's core), which applies the VM's
+// rules, answers its DNS and picks the way out. The floor is what must hold
+// even when that exit is misconfigured, so it is kept outside of it:
 //
 //  1. Locked denies: the host's loopback (127.0.0.0/8, ::1), 0.0.0.0/8, the
 //     cloud metadata endpoints, multicast, broadcast.
 //  2. The host address of the virtual network (HostIP), which the gateway
 //     maps to the host's loopback: open only on Floor.HostPorts, and then
 //     carried to the loopback directly, never to the exit.
-//  3. The virtual network's own subnet.
+//  3. The virtual network's own subnet, but the gateway's address on port
+//     53 (TCP and UDP): the guest's DNS, handed to the exit as any other
+//     connection, which answers it (Kiko's core: sniffed as DNS and
+//     hijacked to its DNS). The gateway has no resolver of its own.
 //  4. The host's own interface addresses, unless Floor.BlockHostAddrs is
 //     off (then they go to the exit like any other address).
 package policy
@@ -29,6 +31,9 @@ const (
 	TCP Proto = "tcp"
 	UDP Proto = "udp"
 )
+
+// DNSPort is the port of the guest's DNS at the gateway's address.
+const DNSPort = 53
 
 // Reasons the floor refuses with.
 const (
@@ -101,6 +106,9 @@ type Network struct {
 	// HostIP is the address in Subnet the gateway maps to the host's
 	// loopback (invalid: none).
 	HostIP netip.Addr
+	// GatewayIP is the gateway's own address in Subnet: the guest's DNS
+	// server, whose port 53 goes to the exit (invalid: none).
+	GatewayIP netip.Addr
 	// HostAddrs returns the host's own interface addresses (nil: none).
 	HostAddrs func() []netip.Addr
 }
@@ -134,6 +142,10 @@ func (f *Floor) Decide(n *Network, proto Proto, dst netip.Addr, port uint16) Ver
 		}
 		return Verdict{Reason: ReasonHostLoopback}
 	}
+	if n.GatewayIP.IsValid() && dst == n.GatewayIP && port == DNSPort {
+		// the guest's DNS: to the exit, which answers it
+		return Verdict{Accept: true}
+	}
 	if n.Subnet.IsValid() && n.Subnet.Contains(dst) {
 		return Verdict{Reason: ReasonGateway}
 	}
@@ -141,29 +153,4 @@ func (f *Floor) Decide(n *Network, proto Proto, dst netip.Addr, port uint16) Ver
 		return Verdict{Reason: ReasonHostAddress}
 	}
 	return Verdict{Accept: true}
-}
-
-// StripAnswer reports whether a DNS answer of dst is removed before it
-// reaches the guest (and why): the floor refuses that address on every
-// port, so a name that resolves to it (a rebinding answer such as
-// 127.0.0.1 or the host address) is not given out. The host address is
-// stripped even when host ports are open: `host` is the name for it.
-func (f *Floor) StripAnswer(n *Network, dst netip.Addr) (bool, string) {
-	dst = Normalize(dst)
-	switch {
-	case inAny(loopbackNets, dst):
-		return true, ReasonLoopback
-	case inAny(metadataNets, dst):
-		return true, ReasonMetadata
-	case inAny(multicastNets, dst):
-		return true, ReasonMulticast
-	case n.HostIP.IsValid() && dst == n.HostIP:
-		return true, ReasonHostLoopback
-	case n.Subnet.IsValid() && n.Subnet.Contains(dst):
-		return true, ReasonGateway
-	}
-	if f.BlockHostAddrs && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
-		return true, ReasonHostAddress
-	}
-	return false, ""
 }

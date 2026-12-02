@@ -1,7 +1,7 @@
 package gateway
 
 // End to end without a VM: a guest network stack (gVisor's netstack) on the
-// other end of a QEMU-protocol connection opens connections through the
+// other end of a stream connection (QEMU's framing) opens connections through the
 // gateway, as a guest kernel would; a test SOCKS5 server (sockstest) is
 // the exit.
 
@@ -15,11 +15,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/miekg/dns"
+	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -69,7 +68,7 @@ func newHarness(t *testing.T, edit func(*config.Config)) *harness {
 		GatewayIP:  gwIP,
 		GatewayMAC: "5a:94:ef:e4:0c:dd",
 		HostIP:     hostIP,
-		Listen:     config.Listen{Qemu: "unix://unused"},
+		Listen:     config.Listen{Vfkit: "unixgram://unused"},
 		Exit:       "socks5://gw:secret@" + srv.Addr,
 	}
 	if edit != nil {
@@ -88,7 +87,8 @@ func newHarness(t *testing.T, edit func(*config.Config)) *harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	gwSide, guestSide := net.Pipe()
-	go func() { _ = gw.AcceptQemu(ctx, gwSide) }()
+	// (QEMU's framing: a stream the test can pipe)
+	go func() { _ = gw.sw.Accept(ctx, gwSide, types.QemuProtocol) }()
 	h.guest = guestStack(t, ctx, guestSide)
 	return h
 }
@@ -364,160 +364,83 @@ func TestNoExitNoConnection(t *testing.T) {
 	refused(t, err)
 }
 
-// dnsServer answers DNS over TCP on the loopback: A records from answers,
-// NXDOMAIN for other names; it counts its connections.
-func dnsServer(t *testing.T, answers map[string][]string, conns *atomic.Int32) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &dns.Server{Listener: &countingListener{Listener: ln, n: conns}, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
-		m := new(dns.Msg)
-		m.SetReply(req)
-		ips, ok := answers[req.Question[0].Name]
-		if !ok {
-			m.Rcode = dns.RcodeNameError
-		}
-		for _, ip := range ips {
-			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(ip)})
-		}
-		_ = w.WriteMsg(m)
-	})}
-	go func() { _ = srv.ActivateAndServe() }()
-	t.Cleanup(func() { _ = srv.Shutdown() })
-	return ln.Addr().String()
-}
-
-type countingListener struct {
-	net.Listener
-	n *atomic.Int32
-}
-
-func (l *countingListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err == nil && l.n != nil {
-		l.n.Add(1)
-	}
-	return c, err
-}
-
-// ask asks the gateway's resolver at ip (UDP, or TCP).
-func (h *harness) ask(ip, name string, qtype uint16, overTCP bool) *dns.Msg {
-	h.t.Helper()
-	q := new(dns.Msg)
-	q.SetQuestion(name, qtype)
-	var c net.Conn
-	if overTCP {
-		var err error
-		if c, err = h.dialTCP(ip, 53); err != nil {
-			h.t.Fatal(err)
-		}
-	} else {
-		c = h.dialUDP(ip, 53)
-	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	dc := &dns.Conn{Conn: c}
-	if err := dc.WriteMsg(q); err != nil {
-		h.t.Fatal(err)
-	}
-	m, err := dc.ReadMsg()
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	return m
-}
-
-func TestDNSGoesToTheExit(t *testing.T) {
-	var conns atomic.Int32
-	srv := dnsServer(t, map[string][]string{
-		"example.com.":    {publicIP},
-		"rebind.example.": {"127.0.0.1", hostIP, "169.254.169.254", "10.0.0.7", publicIP},
-	}, &conns)
-	h := newHarness(t, nil)
-	h.exit.Map = func(proto string, dst netip.AddrPort) string {
-		if proto == "tcp" && dst.String() == gwIP+":53" {
-			return srv
-		}
-		return ""
-	}
-	for _, overTCP := range []bool{false, true} {
-		m := h.ask(gwIP, "example.com.", dns.TypeA, overTCP)
-		if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != publicIP {
-			t.Fatalf("example.com (tcp %v): %v", overTCP, m)
-		}
-	}
-	// what the floor refuses is removed; a local address is the exit's
-	// to judge
-	m := h.ask(gwIP, "rebind.example.", dns.TypeA, false)
-	var got []string
-	for _, rr := range m.Answer {
-		got = append(got, rr.(*dns.A).A.String())
-	}
-	if !slices.Equal(got, []string{"10.0.0.7", publicIP}) {
-		t.Fatalf("rebind answers: %v", got)
-	}
-	if m := h.ask(gwIP, "missing.example.", dns.TypeA, false); m.Rcode != dns.RcodeNameError {
-		t.Fatalf("missing name: %v", m)
-	}
-	// one kept connection for every question
-	if n := conns.Load(); n != 1 {
-		t.Fatalf("%d connections to the exit's DNS", n)
-	}
-	asked := len(h.exit.Seen())
-	// answered here, the exit not asked
-	if m := h.ask(gwIP, "host.", dns.TypeA, false); len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != hostIP {
-		t.Fatalf("host: %v", m)
-	}
-	if m := h.ask(gwIP, "metadata.google.internal.", dns.TypeA, false); m.Rcode != dns.RcodeNameError {
-		t.Fatalf("metadata name: %v", m)
-	}
-	if m := h.ask(gwIP, "1.0.0.127.in-addr.arpa.", dns.TypePTR, false); m.Rcode != dns.RcodeNameError {
-		t.Fatalf("reverse lookup of a refused address: %v", m)
-	}
-	if n := len(h.exit.Seen()); n != asked {
-		t.Fatalf("the exit was asked: %v", h.exit.Seen())
-	}
-	for _, s := range h.exit.Seen() {
-		if s != "tcp "+gwIP+":53" {
-			t.Fatalf("the exit saw %s", s)
-		}
-	}
-}
-
-func TestNoExitNoDNS(t *testing.T) {
-	h := newHarness(t, nil)
-	h.exit.Close()
-	if m := h.ask(gwIP, "example.com.", dns.TypeA, false); m.Rcode != dns.RcodeServerFailure {
-		t.Fatalf("without the exit: %v", m)
-	}
-}
-
-// QEMU's user-network layout: the host's address is the gateway's own; DNS
-// still answers there, and the host opens on the host ports only.
-func TestTheGatewayAddressCanStandForTheHost(t *testing.T) {
+// The guest's DNS to the gateway's address goes to the exit as it came, by
+// UDP ASSOCIATE and CONNECT to 172.16.0.1:53, for it to answer: the
+// gateway answers none itself. Its other ports stay refused.
+func TestTheGuestsDNSGoesToTheExit(t *testing.T) {
 	port := echo(t, "127.0.0.1:0")
-	other := echo(t, "127.0.0.1:0")
-	srv := dnsServer(t, map[string][]string{"example.com.": {publicIP}}, nil)
-	h := newHarness(t, func(c *config.Config) {
-		c.HostIP = gwIP
-		c.DNSIPs = []string{"172.16.0.3"}
-		c.HostPorts = []uint16{port}
-	})
-	h.exit.Map = to(srv)
-	c, err := h.dialTCP(gwIP, port)
+	uaddr, _ := udpEcho(t)
+	h := newHarness(t, nil)
+	h.exit.Map = func(proto string, _ netip.AddrPort) string {
+		if proto == "udp" {
+			return uaddr
+		}
+		return "127.0.0.1:" + itoa(port)
+	}
+	u := h.dialUDP(gwIP, 53)
+	defer u.Close()
+	if err := udpRoundTrip(t, u); err != nil {
+		t.Fatalf("udp to the gateway's DNS: %v", err)
+	}
+	c, err := h.dialTCP(gwIP, 53)
 	if err != nil {
 		t.Fatal(err)
 	}
 	roundTrip(t, c)
 	c.Close()
-	_, err = h.dialTCP(gwIP, other)
+	want := []string{"udp " + gwIP + ":53", "tcp " + gwIP + ":53"}
+	if seen := h.exit.Seen(); !slices.Equal(seen, want) {
+		t.Fatalf("the exit saw %v, want %v", seen, want)
+	}
+	_, err = h.dialTCP(gwIP, 80)
 	refused(t, err)
-	for _, ip := range []string{gwIP, "172.16.0.3"} {
-		if m := h.ask(ip, "example.com.", dns.TypeA, false); len(m.Answer) != 1 {
-			t.Fatalf("dns on %s: %v", ip, m)
+	if seen := h.exit.Seen(); len(seen) != 2 {
+		t.Fatalf("the exit saw %v", seen)
+	}
+}
+
+// Without the exit, a question to the gateway's DNS (even a malformed one)
+// gets no answer: the gateway answers nothing itself.
+func TestNoExitNoDNS(t *testing.T) {
+	h := newHarness(t, nil)
+	h.exit.Close()
+	u := h.dialUDP(gwIP, 53)
+	defer u.Close()
+	_ = u.SetDeadline(time.Now().Add(time.Second))
+	if _, err := u.Write([]byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	if n, err := u.Read(buf); err == nil {
+		t.Fatalf("answered: % x", buf[:n])
+	}
+}
+
+// A UDP flow to the gateway's DNS ends after a short idle time; another
+// flow keeps the usual one.
+func TestTheDNSFlowEndsSoon(t *testing.T) {
+	was := DNSIdleTimeout
+	DNSIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { DNSIdleTimeout = was })
+	uaddr, _ := udpEcho(t)
+	h := newHarness(t, nil)
+	h.exit.Map = to(uaddr)
+	dns := h.dialUDP(gwIP, 53)
+	defer dns.Close()
+	other := h.dialUDP(publicIP, 443)
+	defer other.Close()
+	for _, u := range []net.Conn{dns, other} {
+		if err := udpRoundTrip(t, u); err != nil {
+			t.Fatal(err)
 		}
+	}
+	if n := h.gw.Open(); n != 2 {
+		t.Fatalf("%d flows open", n)
+	}
+	for end := time.Now().Add(3 * time.Second); h.gw.Open() != 1 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	}
+	if n := h.gw.Open(); n != 1 {
+		t.Fatalf("%d flows open after the DNS flow's idle time", n)
 	}
 }
 

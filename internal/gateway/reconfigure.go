@@ -20,7 +20,7 @@ import (
 
 // Reconfigure puts the exit, the host ports and block_host_addrs of cfg in
 // force; it reports whether they differ from those that were. New
-// connections and questions go the new way at once. When the exit
+// connections go the new way at once. When the exit
 // changed, the open connections made through it are closed: what the
 // guest opens in their place takes the new one. When the floor changed,
 // the open connections it now refuses (or would send another way) are
@@ -51,9 +51,8 @@ func (g *Gateway) Reconfigure(cfg *config.Config) (bool, error) {
 	}
 	if exitChanged {
 		g.exitp.Store(exit)
-		g.dns.up.Swap(g.dns.newDNSExit(exit)).close()
 		for _, c := range g.conns.snapshot() {
-			if !c.toHost && !c.tree {
+			if !c.toHost {
 				c.close()
 			}
 		}

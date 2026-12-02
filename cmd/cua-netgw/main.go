@@ -1,15 +1,10 @@
 // cua-netgw is the Cua network gateway: the user-mode network of one VM
-// (a macOS microVM, a QEMU VM on macOS or Windows, a macOS VM), where every
-// connection the guest opens is checked against a safety floor and then
-// handed to the exit, a SOCKS5 server that applies the VM's own rules (in
-// Kiko Space the VM's sing-box).
+// (Virtualization.framework's file-handle device), where every connection
+// the guest opens, its DNS to the gateway included, is checked against a
+// safety floor and then handed to the exit, a SOCKS5 server that applies
+// the VM's own rules (in Kiko Space the VM's inbound of Kiko's core).
 //
 //	cua-netgw -config gateway.json
-//	cua-netgw -tree-relay tree-relay.json
-//
-// The second form is the tree relay of a Linux VM, run inside the VM's
-// network namespace: it carries the guest's TCP to its tree's other running
-// VMs and theirs to it (relay package).
 //
 // The configuration is written by Kiko Space (internal/netgw). SIGHUP reads
 // it again for its exit, host ports and block_host_addrs
@@ -23,13 +18,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
-	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	log "github.com/sirupsen/logrus"
@@ -37,7 +30,6 @@ import (
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
 	"github.com/trycua/cua/libs/cua/netgw/internal/gateway"
-	"github.com/trycua/cua/libs/cua/netgw/internal/relay"
 )
 
 // version is set at build time (-ldflags "-X main.version=...").
@@ -52,17 +44,11 @@ func main() {
 
 func run() error {
 	cfgPath := flag.String("config", "", "the gateway's configuration (JSON)")
-	relayPath := flag.String("tree-relay", "", "run as the tree relay of a Linux VM's namespace (JSON configuration)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("cua-netgw", version)
 		return nil
-	}
-	if *relayPath != "" {
-		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer cancel()
-		return relay.Run(ctx, *relayPath)
 	}
 	if *cfgPath == "" {
 		return errors.New("-config is required")
@@ -104,10 +90,6 @@ func run() error {
 	}()
 
 	g, ctx := errgroup.WithContext(ctx)
-	// The VM's tree, when it has one: members' connections in, its own out.
-	if err := gw.ServeTree(ctx); err != nil {
-		return err
-	}
 	if cfg.Listen.Vfkit != "" {
 		conn, err := transport.ListenUnixgram(cfg.Listen.Vfkit)
 		if err != nil {
@@ -133,41 +115,6 @@ func run() error {
 				log.Warnf("vfkit connection ended: %v", err)
 			}
 			// The VM is gone: so is its network.
-			return errVMGone
-		})
-	}
-	if cfg.Listen.Qemu != "" {
-		ln, err := transport.Listen(cfg.Listen.Qemu)
-		if err != nil {
-			return fmt.Errorf("listen %s: %w", cfg.Listen.Qemu, err)
-		}
-		g.Go(func() error {
-			<-ctx.Done()
-			ln.Close()
-			if u, err := url.Parse(cfg.Listen.Qemu); err == nil && u.Scheme == "unix" {
-				os.Remove(u.Path)
-			}
-			return nil
-		})
-		g.Go(func() error {
-			// One VM, one connection: QEMU connects once it starts; when it
-			// exits (or never comes), so does its network.
-			first := time.AfterFunc(qemuConnectTimeout, func() { ln.Close() })
-			c, err := ln.Accept()
-			first.Stop()
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				if errors.Is(err, net.ErrClosed) {
-					return fmt.Errorf("qemu did not connect within %s", qemuConnectTimeout)
-				}
-				return fmt.Errorf("qemu: %w", err)
-			}
-			ln.Close()
-			if err := gw.AcceptQemu(ctx, c); err != nil && ctx.Err() == nil {
-				log.Warnf("qemu connection ended: %v", err)
-			}
 			return errVMGone
 		})
 	}
@@ -202,6 +149,3 @@ func run() error {
 }
 
 var errVMGone = errors.New("the VM disconnected")
-
-// qemuConnectTimeout bounds the wait for QEMU's first connection.
-const qemuConnectTimeout = 2 * time.Minute

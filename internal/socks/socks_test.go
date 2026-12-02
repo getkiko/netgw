@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/miekg/dns"
-
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks/sockstest"
 )
@@ -232,17 +230,21 @@ func TestRealProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := netip.MustParseAddrPort("1.1.1.1:53")
-	q := new(dns.Msg)
-	q.SetQuestion("one.one.one.one.", dns.TypeA)
-	check := func(m *dns.Msg, err error) {
+	// one.one.one.one A, as bytes (the gateway has no DNS package)
+	q := []byte{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	for _, l := range []string{"one", "one", "one", "one"} {
+		q = append(append(q, byte(len(l))), l...)
+	}
+	q = append(q, 0, 0, 1, 0, 1)
+	check := func(ans []byte, err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(m.Answer) == 0 {
-			t.Fatalf("no answer: %v", m)
+		// the same ID, an answer, NOERROR, at least one answer record
+		if len(ans) < 12 || ans[0] != 0x12 || ans[1] != 0x34 || ans[2]&0x80 == 0 || ans[3]&0x0f != 0 || ans[6]|ans[7] == 0 {
+			t.Fatalf("no answer: % x", ans)
 		}
-		t.Log(m.Answer[0])
 	}
 	t.Run("udp", func(t *testing.T) {
 		u, err := p.DialUDP(ctx(t), server)
@@ -250,8 +252,13 @@ func TestRealProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer u.Close()
-		m, _, err := (&dns.Client{Timeout: 5 * time.Second}).ExchangeWithConn(q, &dns.Conn{Conn: u})
-		check(m, err)
+		_ = u.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := u.Write(q); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 1500)
+		n, err := u.Read(buf)
+		check(buf[:n], err)
 	})
 	t.Run("tcp", func(t *testing.T) {
 		c, err := p.Dial(ctx(t), server)
@@ -259,7 +266,16 @@ func TestRealProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		m, _, err := (&dns.Client{Net: "tcp", Timeout: 5 * time.Second}).ExchangeWithConn(q, &dns.Conn{Conn: c})
-		check(m, err)
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := c.Write(append([]byte{0, byte(len(q))}, q...)); err != nil {
+			t.Fatal(err)
+		}
+		var h [2]byte
+		if _, err := io.ReadFull(c, h[:]); err != nil {
+			t.Fatal(err)
+		}
+		ans := make([]byte, int(h[0])<<8|int(h[1]))
+		_, err = io.ReadFull(c, ans)
+		check(ans, err)
 	})
 }

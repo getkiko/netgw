@@ -14,10 +14,11 @@
 // pkg/virtualnetwork/virtualnetwork.go and pkg/virtualnetwork/services.go.
 // Changes by Cua: the stack's TCP and UDP handlers are the policy-checked
 // forwarders of this package (no NAT table, no ICMP forwarder, no HTTP
-// API; port forwards come from the configuration only), its DNS service is this package's filtering
-// resolver, and DHCP is optional.
+// API; port forwards come from the configuration only), and DHCP is
+// optional.
 // Changes by Kiko Space: what the safety floor lets through goes to the
-// exit (a SOCKS5 server that applies the VM's rules), DNS included.
+// exit (a SOCKS5 server that applies the VM's rules), the guest's DNS to
+// the gateway's address included: the gateway has no DNS service.
 
 // Package gateway is the Cua network gateway: a user-mode network (gVisor's
 // netstack, through gvisor-tap-vsock's switch, link and DHCP) for one VM,
@@ -32,7 +33,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,7 +42,6 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	log "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -52,7 +51,6 @@ import (
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
-	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
 
 // Gateway is one VM's network.
@@ -65,13 +63,10 @@ type Gateway struct {
 	// (reconfigure.go).
 	floor atomic.Pointer[policy.Floor]
 	conns *registry
-	dns   *resolver
 	// Refusals and failures, logged at most once in a while each.
 	said  *limiter
 	ports *forwarder.PortsForwarder
 	pool  *tap.IPPool
-	// The VM's tree (nil: none): its running members, by tree address.
-	tree *tree.Peers
 	// Where every connection the floor lets through goes. It can be
 	// changed while the gateway runs (reconfigure.go).
 	exitp atomic.Pointer[socks.Proxy]
@@ -114,14 +109,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 			}
 		}
 	}
-	// More resolver addresses: the stack's own, answered for in ARP, never
-	// leased.
-	for _, ip := range cfg.DNSIPs {
-		virtualIPs = append(virtualIPs, ip)
-		if err := pool.Reserve(ip, "reserved:dns"); err != nil {
-			return nil, fmt.Errorf("dns address %s: %w", ip, err)
-		}
-	}
 	link, err := tap.NewLinkEndpoint(false, uint32(cfg.MTU), cfg.GatewayMAC, cfg.GatewayIP, virtualIPs)
 	if err != nil {
 		return nil, fmt.Errorf("link: %w", err)
@@ -137,13 +124,11 @@ func New(cfg *config.Config) (*Gateway, error) {
 	if err := s.CreateNIC(1, link); err != nil {
 		return nil, errors.New(err.String())
 	}
-	for _, ip := range append([]string{cfg.GatewayIP}, cfg.DNSIPs...) {
-		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddrFrom4(netip.MustParseAddr(ip).As4()).WithPrefix(),
-		}, stack.AddressProperties{}); err != nil {
-			return nil, errors.New(err.String())
-		}
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddrFrom4(netip.MustParseAddr(cfg.GatewayIP).As4()).WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		return nil, errors.New(err.String())
 	}
 	// Spoofing and promiscuous mode: the stack answers for every
 	// destination, so the forwarders see each connection the guest opens.
@@ -165,6 +150,7 @@ func New(cfg *config.Config) (*Gateway, error) {
 		network: policy.Network{
 			Subnet:    subnet.Masked(),
 			HostIP:    hostIP,
+			GatewayIP: netip.MustParseAddr(cfg.GatewayIP),
 			HostAddrs: hostAddrs(),
 		},
 		conns:        newRegistry(),
@@ -173,9 +159,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 		HostLoopback: netip.MustParseAddr("127.0.0.1"),
 		dialTimeout:  time.Duration(cfg.TCPConnectTimeoutSecs) * time.Second,
 	}
-	if cfg.Tree != nil {
-		g.tree = tree.Open(cfg.Tree.Peers)
-	}
 	p, err := socks.Parse(cfg.Exit)
 	if err != nil {
 		return nil, fmt.Errorf("exit: %w", err)
@@ -183,11 +166,10 @@ func New(cfg *config.Config) (*Gateway, error) {
 	g.exitp.Store(p)
 	g.floor.Store(cfg.Floor())
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
+	// (nothing of the gateway's own listens on port 53: the guest's DNS
+	// reaches the forwarders, and the exit)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)
 
-	if g.dns, err = newResolver(g); err != nil {
-		return nil, fmt.Errorf("dns: %w", err)
-	}
 	if len(cfg.Forwards) > 0 {
 		g.ports = forwarder.NewPortsForwarder(s)
 		for _, f := range cfg.Forwards {
@@ -202,7 +184,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 			Subnet:            cfg.Subnet,
 			GatewayIP:         cfg.GatewayIP,
 			GatewayMacAddress: cfg.GatewayMAC,
-			DNSSearchDomains:  cfg.SearchDomains,
 			DHCPStaticLeases:  cfg.StaticLeases,
 		}, s, pool)
 		if err != nil {
@@ -217,43 +198,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 	return g, nil
 }
 
-// ServeTree takes the tree's connections on the configured ingress socket
-// and follows the peers file, until ctx ends. Nothing without a tree.
-func (g *Gateway) ServeTree(ctx context.Context) error {
-	if g.cfg.Tree == nil || g.tree == nil {
-		return nil
-	}
-	ln, err := tree.Listen(g.cfg.Tree.Ingress)
-	if err != nil {
-		return fmt.Errorf("tree ingress %s: %w", g.cfg.Tree.Ingress, err)
-	}
-	guest := netip.MustParseAddr(g.cfg.Tree.GuestIP)
-	go func() {
-		<-ctx.Done()
-		ln.Close()
-		os.Remove(g.cfg.Tree.Ingress)
-	}()
-	go g.tree.Watch(time.Second, ctx.Done(), func(err error) {
-		log.Errorf("tree peers not reloaded (the previous ones stay): %v", err)
-	})
-	go tree.Serve(ln, g.tree, func(ctx context.Context, port uint16) (net.Conn, error) {
-		return gonet.DialContextTCP(ctx, g.stack, tcpip.FullAddress{
-			NIC:  1,
-			Addr: tcpip.AddrFrom4(guest.As4()),
-			Port: port,
-		}, ipv4.ProtocolNumber)
-	}, g.dialTimeout)
-	return nil
-}
-
-// treeSocket is the ingress of tree member dst, when it is one.
-func (g *Gateway) treeSocket(dst netip.Addr) (string, bool) {
-	if g.tree == nil {
-		return "", false
-	}
-	return g.tree.Socket(dst)
-}
-
 // Close stops the published ports.
 func (g *Gateway) Close() error {
 	if g.ports != nil {
@@ -265,11 +209,6 @@ func (g *Gateway) Close() error {
 // AcceptVfkit serves a Virtualization.framework file-handle device.
 func (g *Gateway) AcceptVfkit(ctx context.Context, conn net.Conn) error {
 	return g.sw.Accept(ctx, conn, types.VfkitProtocol)
-}
-
-// AcceptQemu serves a QEMU -netdev stream connection.
-func (g *Gateway) AcceptQemu(ctx context.Context, conn net.Conn) error {
-	return g.sw.Accept(ctx, conn, types.QemuProtocol)
 }
 
 // decide is the floor's answer, logged when it refuses.
@@ -303,9 +242,6 @@ func (g *Gateway) staleFloor(proto policy.Proto, dst netip.Addr, port uint16, v 
 func (g *Gateway) recheck() {
 	f := g.floor.Load()
 	for _, c := range g.conns.snapshot() {
-		if c.tree {
-			continue
-		}
 		v := f.Decide(&g.network, c.proto, c.dst, c.port)
 		if !v.Accept || v.ToHostLoopback != c.toHost {
 			if !v.Accept {

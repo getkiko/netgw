@@ -20,7 +20,8 @@
 // exit) can close them; the outbound connection is closed when the guest's endpoint
 // cannot be made.
 // Changes by Kiko Space: the check is the safety floor, and what it lets
-// through is made through the exit (exit.go); refusals are logged.
+// through is made through the exit (exit.go); refusals are logged; a UDP
+// flow to the gateway's DNS ends after a short idle time.
 
 package gateway
 
@@ -44,7 +45,6 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
-	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
 
 // Most TCP connections being dialled at once.
@@ -53,6 +53,20 @@ const tcpMaxInFlight = 128
 // udpExitTimeout bounds opening a UDP flow through the exit: the flow's
 // datagrams wait for it.
 const udpExitTimeout = 10 * time.Second
+
+// DNSIdleTimeout ends a UDP flow to the gateway's DNS after this long
+// without traffic (a resolver's source port is one question or a few):
+// every other flow keeps forwarder.UDPConnTrackTimeout. A variable for
+// tests.
+var DNSIdleTimeout = 10 * time.Second
+
+// udpIdle is how long a UDP flow to dst:port lives without traffic.
+func (g *Gateway) udpIdle(dst netip.Addr, port uint16) time.Duration {
+	if dst == g.network.GatewayIP && port == policy.DNSPort {
+		return DNSIdleTimeout
+	}
+	return forwarder.UDPConnTrackTimeout
+}
 
 func (g *Gateway) target(v policy.Verdict, dst netip.Addr, port uint16) string {
 	if v.ToHostLoopback {
@@ -75,20 +89,7 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 		exit := g.exit()
 		var outbound net.Conn
 		var err error
-		isTree := tree.Range.Contains(dst) && !v.ToHostLoopback
 		switch {
-		case isTree:
-			// The tree carries it to a running member of this VM's tree
-			// only, never to the exit.
-			sock, ok := g.treeSocket(dst)
-			if !ok {
-				g.refused(tree.ReasonOtherTree, policy.TCP, netip.AddrPortFrom(dst, port))
-				r.Complete(true)
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
-			outbound, err = tree.Dial(ctx, sock, g.tree.Self(), port)
-			cancel()
 		case v.ToHostLoopback:
 			outbound, err = net.DialTimeout("tcp", g.target(v, dst, port), g.dialTimeout)
 		default:
@@ -122,15 +123,15 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 				outbound.Close()
 			})
 		}
-		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, toHost: v.ToHostLoopback, tree: isTree, close: closeBoth})
+		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, toHost: v.ToHostLoopback, close: closeBoth})
 		defer g.conns.remove(key)
 		defer closeBoth()
-		if !v.ToHostLoopback && !isTree && g.staleExit(exit) {
+		if !v.ToHostLoopback && g.staleExit(exit) {
 			// Reconfigure changed the exit while this one was dialled, and
 			// did not see it to close it
 			return
 		}
-		if !isTree && g.staleFloor(policy.TCP, dst, port, v) {
+		if g.staleFloor(policy.TCP, dst, port, v) {
 			// or the floor
 			return
 		}
@@ -154,11 +155,6 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 		if !v.Accept {
 			return true
 		}
-		if tree.Range.Contains(dst) && !v.ToHostLoopback {
-			// The tree carries TCP only.
-			g.refused(tree.ReasonTCPOnly, policy.UDP, netip.AddrPortFrom(dst, port))
-			return true
-		}
 		var wq waiter.Queue
 		ep, tcpErr := r.CreateEndpoint(&wq)
 		if tcpErr != nil {
@@ -172,7 +168,7 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 		target := g.target(v, dst, port)
 		exit := g.exit() // as for TCP
 		via := !v.ToHostLoopback
-		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep)}, func(net.Addr) (net.Conn, error) {
+		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep), idle: g.udpIdle(dst, port)}, func(net.Addr) (net.Conn, error) {
 			if via {
 				ctx, cancel := context.WithTimeout(context.Background(), min(g.dialTimeout, udpExitTimeout))
 				defer cancel()
@@ -201,9 +197,10 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 	})
 }
 
-// idleListener ends a UDP flow after forwarder.UDPConnTrackTimeout without
-// traffic (gvisor-tap-vsock's autoStoppingListener).
+// idleListener ends a UDP flow after idle without traffic
+// (gvisor-tap-vsock's autoStoppingListener).
 type idleListener struct {
+	idle       time.Duration
 	underlying interface {
 		ReadFrom(b []byte) (int, net.Addr, error)
 		WriteTo(b []byte, addr net.Addr) (int, error)
@@ -213,12 +210,12 @@ type idleListener struct {
 }
 
 func (l *idleListener) ReadFrom(b []byte) (int, net.Addr, error) {
-	_ = l.underlying.SetReadDeadline(time.Now().Add(forwarder.UDPConnTrackTimeout))
+	_ = l.underlying.SetReadDeadline(time.Now().Add(l.idle))
 	return l.underlying.ReadFrom(b)
 }
 
 func (l *idleListener) WriteTo(b []byte, addr net.Addr) (int, error) {
-	_ = l.underlying.SetReadDeadline(time.Now().Add(forwarder.UDPConnTrackTimeout))
+	_ = l.underlying.SetReadDeadline(time.Now().Add(l.idle))
 	return l.underlying.WriteTo(b, addr)
 }
 
@@ -235,10 +232,9 @@ type conn struct {
 	proto policy.Proto
 	dst   netip.Addr
 	port  uint16
-	// toHost: carried to the host's loopback; tree: to a member of the
-	// tree; neither: through the exit
-	toHost, tree bool
-	close        func()
+	// toHost: carried to the host's loopback; else through the exit
+	toHost bool
+	close  func()
 }
 
 type registry struct {

@@ -2,16 +2,15 @@ package gateway
 
 // The exit: the SOCKS5 server every connection the floor lets through goes
 // to (config.Exit), TCP with CONNECT and UDP with one UDP ASSOCIATE for
-// each flow. In Kiko Space it is the VM's sing-box on the host's loopback,
-// which applies the VM's rules, answers its DNS (dns.go) and picks the way
-// out (directly, a SOCKS5 proxy, a chain of proxies).
+// each flow. In Kiko Space it is the VM's inbound of Kiko's core on the
+// host's loopback, which applies the VM's rules, answers its DNS (what the
+// guest sends to the gateway's address, port 53) and picks the way out.
 //
 // It fails closed: when the exit does not answer, the connection is
 // refused and logged. The host's own network is never used in its place.
 //
 // What does not go to it: the host address on the host ports (carried to
-// the host's loopback, which a SOCKS5 server would refuse or misplace) and
-// the tree.
+// the host's loopback, which a SOCKS5 server would refuse or misplace).
 
 import (
 	"context"

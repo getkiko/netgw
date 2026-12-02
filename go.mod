@@ -7,7 +7,6 @@ toolchain go1.26.10
 require (
 	github.com/containers/gvisor-tap-vsock v0.9.0
 	github.com/inetaf/tcpproxy v0.0.0-20260515195445-c159a6051109
-	github.com/miekg/dns v1.1.73
 	github.com/sirupsen/logrus v1.10.2
 	golang.org/x/sync v0.23.0
 	gvisor.dev/gvisor v0.0.0-20260413194555-9680d69bf798

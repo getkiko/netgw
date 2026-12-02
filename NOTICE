@@ -17,8 +17,8 @@ How it is used:
       internal/gateway/forward.go  from pkg/services/forwarder/tcp.go, udp.go
                                    and udp_proxy.go
 
-It also depends on gVisor (https://gvisor.dev, Apache-2.0), miekg/dns
-(BSD-3-Clause), inetaf/tcpproxy (Apache-2.0), sirupsen/logrus (MIT),
+It also depends on gVisor (https://gvisor.dev, Apache-2.0), inetaf/tcpproxy
+(Apache-2.0), sirupsen/logrus (MIT),
 insomniacslk/dhcp (BSD-3-Clause) and golang.org/x modules (BSD-3-Clause);
 their licenses are in the Go module cache entries go.sum pins.
 

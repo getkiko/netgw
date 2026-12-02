@@ -20,21 +20,15 @@ import (
 type Config struct {
 	// Subnet of the virtual network ("172.16.0.0/29").
 	Subnet string `json:"subnet"`
-	// GatewayIP is the gateway's address in Subnet; it also answers DNS
-	// (and DHCP when on).
+	// GatewayIP is the gateway's address in Subnet: the guest's router, its
+	// DNS server (port 53 goes to the exit, which answers it) and its DHCP
+	// server when on.
 	GatewayIP string `json:"gateway_ip"`
 	// GatewayMAC is the gateway's MAC address.
 	GatewayMAC string `json:"gateway_mac"`
 	// HostIP, when set, is an address in Subnet that stands for the host:
-	// a connection to it goes to the host's loopback, but only when an
-	// exact rule allows it (the localhost preset's ports). It may be the
-	// gateway's own address (QEMU's user network has the host there): the
-	// gateway still answers DNS and DHCP on it.
+	// a connection to it goes to the host's loopback, on HostPorts only.
 	HostIP string `json:"host_ip,omitempty"`
-	// DNSIPs are more addresses in Subnet where the gateway answers DNS
-	// (QEMU's user network has its resolver at 10.0.2.3; a guest restored
-	// from a snapshot keeps using it).
-	DNSIPs []string `json:"dns_ips,omitempty"`
 	// MTU of the virtual link (default 1500).
 	MTU int `json:"mtu,omitempty"`
 	// DHCP hands out addresses in Subnet (guests that ask, such as
@@ -42,8 +36,6 @@ type Config struct {
 	DHCP bool `json:"dhcp,omitempty"`
 	// StaticLeases are DHCP leases: address -> MAC address.
 	StaticLeases map[string]string `json:"static_leases,omitempty"`
-	// SearchDomains are handed out with DHCP.
-	SearchDomains []string `json:"search_domains,omitempty"`
 	// Forwards publish guest ports on the host: connections to Host (an
 	// address and port on the host's loopback) are carried to Guest (an
 	// address in Subnet and a port). They are host-initiated, so the rules
@@ -59,11 +51,11 @@ type Config struct {
 	// Exit (socks5://[user:password@]host:port) is where every connection
 	// and UDP flow the safety floor (policy package) lets through goes, by
 	// CONNECT and UDP ASSOCIATE: the VM's own rules, its DNS and its way
-	// out are the exit's (in Kiko Space the VM's sing-box). The guest's DNS
-	// questions to the gateway are sent to it as DNS over TCP to
-	// GatewayIP:53, for it to answer. Nothing falls back to the host's own
-	// network: when the exit does not answer, those connections fail. Only
-	// the host address (on HostPorts) and the tree keep a way of their own.
+	// out are the exit's (in Kiko Space the VM's inbound of Kiko's core).
+	// The guest's DNS to GatewayIP:53 goes to it as it came (UDP or TCP),
+	// for it to answer. Nothing falls back to the host's own network: when
+	// the exit does not answer, those connections fail. Only the host
+	// address (on HostPorts) keeps a way of its own.
 	Exit string `json:"exit"`
 	// HostPorts are the ports of the host's loopback the guest reaches at
 	// HostIP (TCP and UDP); every other port of HostIP is refused.
@@ -77,20 +69,6 @@ type Config struct {
 	LogLevel string `json:"log_level,omitempty"`
 	// TCPConnectTimeoutSecs bounds an outbound dial (default 30).
 	TCPConnectTimeoutSecs int `json:"tcp_connect_timeout_secs,omitempty"`
-	// Tree, when set, carries TCP between this VM and the other running
-	// VMs of its tree (tree package).
-	Tree *Tree `json:"tree,omitempty"`
-}
-
-// Tree is a VM's place in its tree.
-type Tree struct {
-	// Peers is the peers file (tree package), reloaded when it changes.
-	Peers string `json:"peers"`
-	// Ingress is the Unix socket where the tree's members connect.
-	Ingress string `json:"ingress"`
-	// GuestIP is the guest's address in Subnet: where a member's
-	// connection goes.
-	GuestIP string `json:"guest_ip"`
 }
 
 // Forward is one published port (TCP).
@@ -99,15 +77,11 @@ type Forward struct {
 	Guest string `json:"guest"`
 }
 
-// Listen names the endpoints a VM's network device connects to; at least
-// one is set.
+// Listen names the endpoint a VM's network device connects to.
 type Listen struct {
 	// Vfkit: unixgram://<path>, Ethernet frames as datagrams after a
 	// "VFKT" greeting (Virtualization.framework's file-handle device).
 	Vfkit string `json:"vfkit,omitempty"`
-	// Qemu: unix://<path> or tcp://127.0.0.1:<port>, frames with a 32-bit
-	// big-endian length (QEMU's -netdev stream).
-	Qemu string `json:"qemu,omitempty"`
 }
 
 // Load reads path; relative file names in it are relative to its folder.
@@ -129,9 +103,6 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	abs(&c.PIDFile)
-	if c.Tree != nil {
-		abs(&c.Tree.Peers)
-	}
 	if err := c.Check(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -165,12 +136,6 @@ func (c *Config) Check() error {
 			return fmt.Errorf("host_ip %q: an address in %s", c.HostIP, c.Subnet)
 		}
 	}
-	for _, ip := range c.DNSIPs {
-		a, err := netip.ParseAddr(ip)
-		if err != nil || !sub.Contains(a) || a == gw {
-			return fmt.Errorf("dns_ips %q: another address in %s", ip, c.Subnet)
-		}
-	}
 	for ip, mac := range c.StaticLeases {
 		a, err := netip.ParseAddr(ip)
 		if err != nil || !sub.Contains(a) {
@@ -196,8 +161,8 @@ func (c *Config) Check() error {
 	if c.MTU < 576 || c.MTU > 65535 {
 		return fmt.Errorf("mtu %d: 576 to 65535", c.MTU)
 	}
-	if c.Listen.Vfkit == "" && c.Listen.Qemu == "" {
-		return fmt.Errorf("listen: no endpoint (vfkit or qemu)")
+	if c.Listen.Vfkit == "" {
+		return fmt.Errorf("listen: no endpoint (vfkit)")
 	}
 	if c.TCPConnectTimeoutSecs <= 0 {
 		c.TCPConnectTimeoutSecs = 30
@@ -215,15 +180,6 @@ func (c *Config) Check() error {
 	}
 	if len(c.HostPorts) > 0 && c.HostIP == "" {
 		return fmt.Errorf("host_ports: no host_ip")
-	}
-	if t := c.Tree; t != nil {
-		g, err := netip.ParseAddr(t.GuestIP)
-		if err != nil || !sub.Contains(g) {
-			return fmt.Errorf("tree.guest_ip %q: an address in %s", t.GuestIP, c.Subnet)
-		}
-		if t.Peers == "" || t.Ingress == "" {
-			return fmt.Errorf("tree: a peers file and an ingress socket")
-		}
 	}
 	return nil
 }
