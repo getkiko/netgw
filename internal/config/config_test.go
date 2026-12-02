@@ -36,17 +36,18 @@ func TestFilesAreBesideTheConfig(t *testing.T) {
 
 func TestBadConfigsAreRefused(t *testing.T) {
 	for want, s := range map[string]string{
-		"subnet":     strings.Replace(good, "172.16.0.0/29", "fd00::/64", 1),
-		"gateway_ip": strings.Replace(good, `"gateway_ip":"172.16.0.1"`, `"gateway_ip":"10.0.0.1"`, 1),
-		"host_ip":    strings.Replace(good, `"host_ip":"172.16.0.6"`, `"host_ip":"10.0.0.6"`, 1),
-		"forward":    strings.Replace(good, `"listen"`, `"forwards":[{"host":"0.0.0.0:80","guest":"172.16.0.2:80"}],"listen"`, 1),
-		"forward to": strings.Replace(good, `"listen"`, `"forwards":[{"host":"127.0.0.1:80","guest":"10.0.0.2:80"}],"listen"`, 1),
-		"listen":     strings.Replace(good, `{"vfkit":"unixgram:///r/gv.sock"}`, `{}`, 1),
-		"unknown":    strings.Replace(good, `"subnet"`, `"rules":"rules.json","subnet"`, 1),
-		"exit":       strings.Replace(good, `"socks5://u:p@127.0.0.1:1080"`, `"http://127.0.0.1:8080"`, 1),
-		"exit: none": strings.Replace(good, `"exit":"socks5://u:p@127.0.0.1:1080",`, ``, 1),
-		"host_ports": strings.Replace(good, `"listen"`, `"host_ports":[80,80],"listen"`, 1),
-		"no host_ip": strings.Replace(strings.Replace(good, `"host_ip":"172.16.0.6",`, ``, 1), `"listen"`, `"host_ports":[80],"listen"`, 1),
+		"subnet":                          strings.Replace(good, "172.16.0.0/29", "fd00::/64", 1),
+		"gateway_ip":                      strings.Replace(good, `"gateway_ip":"172.16.0.1"`, `"gateway_ip":"10.0.0.1"`, 1),
+		"host_ip":                         strings.Replace(good, `"host_ip":"172.16.0.6"`, `"host_ip":"10.0.0.6"`, 1),
+		"another address than gateway_ip": strings.Replace(good, `"host_ip":"172.16.0.6"`, `"host_ip":"172.16.0.1"`, 1),
+		"forward":                         strings.Replace(good, `"listen"`, `"forwards":[{"host":"0.0.0.0:80","guest":"172.16.0.2:80"}],"listen"`, 1),
+		"forward to":                      strings.Replace(good, `"listen"`, `"forwards":[{"host":"127.0.0.1:80","guest":"10.0.0.2:80"}],"listen"`, 1),
+		"listen":                          strings.Replace(good, `{"vfkit":"unixgram:///r/gv.sock"}`, `{}`, 1),
+		"unknown":                         strings.Replace(good, `"subnet"`, `"rules":"rules.json","subnet"`, 1),
+		"exit":                            strings.Replace(good, `"socks5://u:p@127.0.0.1:1080"`, `"http://127.0.0.1:8080"`, 1),
+		"exit: none":                      strings.Replace(good, `"exit":"socks5://u:p@127.0.0.1:1080",`, ``, 1),
+		"host_ports":                      strings.Replace(good, `"listen"`, `"host_ports":[80,80],"listen"`, 1),
+		"no host_ip":                      strings.Replace(strings.Replace(good, `"host_ip":"172.16.0.6",`, ``, 1), `"listen"`, `"host_ports":[80],"listen"`, 1),
 	} {
 		if _, err := load(t, s); err == nil || (want != "unknown" && !strings.Contains(err.Error(), want)) {
 			t.Errorf("%s: %v", want, err)

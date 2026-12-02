@@ -101,12 +101,11 @@ func New(cfg *config.Config) (*Gateway, error) {
 	var hostIP netip.Addr
 	if cfg.HostIP != "" {
 		hostIP = netip.MustParseAddr(cfg.HostIP)
-		if cfg.HostIP != cfg.GatewayIP {
-			virtualIPs = append(virtualIPs, cfg.HostIP)
-			// Never leased: it stands for the host.
-			if err := pool.Reserve(cfg.HostIP, "reserved:host"); err != nil {
-				return nil, fmt.Errorf("host address: %w", err)
-			}
+		// (another address than the gateway's: config.Check)
+		virtualIPs = append(virtualIPs, cfg.HostIP)
+		// Never leased: it stands for the host.
+		if err := pool.Reserve(cfg.HostIP, "reserved:host"); err != nil {
+			return nil, fmt.Errorf("host address: %w", err)
 		}
 	}
 	link, err := tap.NewLinkEndpoint(false, uint32(cfg.MTU), cfg.GatewayMAC, cfg.GatewayIP, virtualIPs)

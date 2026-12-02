@@ -293,9 +293,12 @@ func TestTheHostPortsReachTheHostLoopback(t *testing.T) {
 }
 
 func TestTheHostsOwnAddress(t *testing.T) {
+	// (not one in the test's own virtual network: a host that is itself a
+	// VM behind such a gateway has 172.16.0.2, the test guest's own)
+	subnet := netip.MustParsePrefix("172.16.0.0/29")
 	var lan netip.Addr
 	for _, a := range hostAddrs()() {
-		if a.Is4() && !a.IsLoopback() && !a.IsLinkLocalUnicast() {
+		if a.Is4() && !a.IsLoopback() && !a.IsLinkLocalUnicast() && !subnet.Contains(a) {
 			lan = a
 			break
 		}

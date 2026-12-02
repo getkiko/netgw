@@ -28,6 +28,7 @@ type Config struct {
 	GatewayMAC string `json:"gateway_mac"`
 	// HostIP, when set, is an address in Subnet that stands for the host:
 	// a connection to it goes to the host's loopback, on HostPorts only.
+	// Not GatewayIP, whose port 53 is the guest's DNS.
 	HostIP string `json:"host_ip,omitempty"`
 	// MTU of the virtual link (default 1500).
 	MTU int `json:"mtu,omitempty"`
@@ -134,6 +135,11 @@ func (c *Config) Check() error {
 		h, err := netip.ParseAddr(c.HostIP)
 		if err != nil || !sub.Contains(h) {
 			return fmt.Errorf("host_ip %q: an address in %s", c.HostIP, c.Subnet)
+		}
+		if h == gw {
+			// the gateway's address is the guest's DNS, which goes to the
+			// exit
+			return fmt.Errorf("host_ip %q: another address than gateway_ip", c.HostIP)
 		}
 	}
 	for ip, mac := range c.StaticLeases {
