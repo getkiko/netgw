@@ -15,20 +15,18 @@ import (
 	"strings"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 )
 
 // Reconfigure puts the exit, the host ports and block_host_addrs of cfg in
-// force; it reports whether they differ from those that were. New
-// connections go the new way at once. When the exit
-// changed, the open connections made through it are closed: what the
-// guest opens in their place takes the new one. When the floor changed,
-// the open connections it now refuses (or would send another way) are
-// closed. An error leaves everything as it was.
+// force; it reports whether they differ from those that were. Packets go
+// the new way at once. When the exit changed, the gateway connects to the
+// new one (the old one's connection ends). When the floor changed, the
+// open connections to the host it now refuses are closed. An error leaves
+// everything as it was.
 func (g *Gateway) Reconfigure(cfg *config.Config) (bool, error) {
-	exit, err := socks.Parse(cfg.Exit)
+	path, err := config.ExitPath(cfg.Exit)
 	if err != nil {
-		return false, fmt.Errorf("exit: %w", err)
+		return false, err
 	}
 	floor := cfg.Floor()
 	for i, p := range floor.HostPorts {
@@ -50,12 +48,7 @@ func (g *Gateway) Reconfigure(cfg *config.Config) (bool, error) {
 		g.floor.Store(floor)
 	}
 	if exitChanged {
-		g.exitp.Store(exit)
-		for _, c := range g.conns.snapshot() {
-			if !c.toHost {
-				c.close()
-			}
-		}
+		g.kiko.setPath(path)
 	}
 	if floorChanged {
 		g.recheck()
@@ -63,8 +56,8 @@ func (g *Gateway) Reconfigure(cfg *config.Config) (bool, error) {
 	return true, nil
 }
 
-// Mark names the exit and the floor's settings of cfg without saying them
-// (the exit holds a password): the control socket answers "mark" with the
+// Mark names the exit and the floor's settings of cfg without saying them:
+// the control socket answers "mark" with the
 // mark of those in force.
 func Mark(cfg *config.Config) string {
 	f := cfg.Floor()

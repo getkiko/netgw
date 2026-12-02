@@ -1,8 +1,9 @@
 // cua-netgw is the Cua network gateway: the user-mode network of one VM
 // (Virtualization.framework's file-handle device), where every connection
 // the guest opens, its DNS to the gateway included, is checked against a
-// safety floor and then handed to the exit, a SOCKS5 server that applies
-// the VM's own rules (in Kiko Space the VM's inbound of Kiko's core).
+// safety floor and then handed, as IP packets, to the exit: a packet
+// inbound that applies the VM's own rules (in Kiko Space the VM's inbound
+// of Kiko's core, on a unix socket).
 //
 //	cua-netgw -config gateway.json
 //	cua-netgw -takeover -config gateway.json
@@ -80,6 +81,7 @@ func run() error {
 		return err
 	}
 	gw.Version = version
+	defer gw.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 

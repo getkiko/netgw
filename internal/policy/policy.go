@@ -1,10 +1,12 @@
 // Package policy is the gateway's safety floor: what it refuses for every
-// connection a guest opens, whatever the rest of the way decides.
+// packet a guest sends, whatever the rest of the way decides.
 //
-// Everything the floor lets through is handed to the exit (a SOCKS5 server,
-// in Kiko Space the VM's inbound of Kiko's core), which applies the VM's
-// rules, answers its DNS and picks the way out. The floor is what must hold
-// even when that exit is misconfigured, so it is kept outside of it:
+// Everything the floor lets through is handed to the exit (in Kiko Space
+// the VM's packet inbound of Kiko's core, which takes the guest's IP
+// packets), which applies the VM's rules, answers its DNS and picks the way
+// out. The floor is what must hold even when that exit is misconfigured,
+// so it is kept outside of it. Decide is asked for every packet: it does
+// not allocate.
 //
 //  1. Locked denies: the host's loopback (127.0.0.0/8, ::1), 0.0.0.0/8, the
 //     cloud metadata endpoints, multicast, broadcast.
@@ -22,6 +24,7 @@ package policy
 import (
 	"net/netip"
 	"slices"
+	"sync/atomic"
 )
 
 // Proto is a transport protocol.
@@ -30,6 +33,8 @@ type Proto string
 const (
 	TCP Proto = "tcp"
 	UDP Proto = "udp"
+	// Other: any other IP protocol (ICMP): judged by its address alone.
+	Other Proto = "ip"
 )
 
 // DNSPort is the port of the guest's DNS at the gateway's address.
@@ -109,8 +114,9 @@ type Network struct {
 	// GatewayIP is the gateway's own address in Subnet: the guest's DNS
 	// server, whose port 53 goes to the exit (invalid: none).
 	GatewayIP netip.Addr
-	// HostAddrs returns the host's own interface addresses (nil: none).
-	HostAddrs func() []netip.Addr
+	// HostAddrs are the host's own interface addresses as last seen
+	// (nil, or nothing stored: none).
+	HostAddrs *atomic.Pointer[[]netip.Addr]
 }
 
 // Verdict is the floor's answer for one connection.
@@ -123,8 +129,8 @@ type Verdict struct {
 	ToHostLoopback bool
 }
 
-// Decide answers whether the guest may open proto to dst:port, and where
-// it goes when it may.
+// Decide answers whether the guest may send proto to dst:port (port 0:
+// no port, as for Other), and where it goes when it may.
 func (f *Floor) Decide(n *Network, proto Proto, dst netip.Addr, port uint16) Verdict {
 	_ = proto // the floor is the same for TCP and UDP
 	dst = Normalize(dst)
@@ -149,8 +155,10 @@ func (f *Floor) Decide(n *Network, proto Proto, dst netip.Addr, port uint16) Ver
 	if n.Subnet.IsValid() && n.Subnet.Contains(dst) {
 		return Verdict{Reason: ReasonGateway}
 	}
-	if f.BlockHostAddrs && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
-		return Verdict{Reason: ReasonHostAddress}
+	if f.BlockHostAddrs && n.HostAddrs != nil {
+		if addrs := n.HostAddrs.Load(); addrs != nil && slices.Contains(*addrs, dst) {
+			return Verdict{Reason: ReasonHostAddress}
+		}
 	}
 	return Verdict{Accept: true}
 }

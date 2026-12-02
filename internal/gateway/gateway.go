@@ -16,17 +16,20 @@
 // forwarders of this package (no NAT table, no ICMP forwarder, no HTTP
 // API; port forwards come from the configuration only), and DHCP is
 // optional.
-// Changes by Kiko Space: what the safety floor lets through goes to the
-// exit (a SOCKS5 server that applies the VM's rules), the guest's DNS to
-// the gateway's address included: the gateway has no DNS service. Building
+// Changes by Kiko Space: the gateway's stack terminates nothing of what
+// the guest sends out: each IP packet the safety floor lets through goes
+// as it is to the exit, a packet inbound of Kiko's core that applies the
+// VM's rules (filter.go, kiko.go), the guest's DNS to the gateway's
+// address included (the gateway has no DNS service). The stack keeps ARP,
+// DHCP, the host ports and the resets of what the floor refuses. Building
 // the network is apart from serving it (serve.go), and the published ports
 // are the gateway's own (forwards.go), so that a new gateway can take the
 // sockets of a running one over (handover.go).
 
 // Package gateway is the Cua network gateway: a user-mode network (gVisor's
 // netstack, through gvisor-tap-vsock's switch, link and DHCP) for one VM,
-// where every connection the guest opens is checked against the safety
-// floor (policy package) and then made through the exit (exit.go), which
+// where every packet the guest sends out is checked against the safety
+// floor (policy package) and then handed to the exit (kiko.go), which
 // applies the VM's own rules.
 package gateway
 
@@ -51,7 +54,6 @@ import (
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
-	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 )
 
 // Gateway is one VM's network.
@@ -67,9 +69,18 @@ type Gateway struct {
 	// Refusals and failures, logged at most once in a while each.
 	said *limiter
 	pool *tap.IPPool
-	// Where every connection the floor lets through goes. It can be
-	// changed while the gateway runs (reconfigure.go).
-	exitp atomic.Pointer[socks.Proxy]
+	// Where every packet the floor lets through goes (kiko.go); its path
+	// can be changed while the gateway runs (reconfigure.go).
+	kiko *kikoPeer
+	// The way of each packet (filter.go): what it knows of the network.
+	filter    *filter
+	leases    []lease
+	gatewayIP [4]byte
+	// (255.255.255.255 without a host address: never a destination there)
+	hostIP    [4]byte
+	broadcast [4]byte
+	hostAddrs atomic.Pointer[[]netip.Addr]
+	done      chan struct{}
 	// Reconfigure, one at a time.
 	reconf sync.Mutex
 
@@ -117,7 +128,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 	}
 	sw := tap.NewSwitch(false)
 	link.Connect(sw)
-	sw.Connect(link)
 
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
@@ -133,7 +143,8 @@ func New(cfg *config.Config) (*Gateway, error) {
 		return nil, errors.New(err.String())
 	}
 	// Spoofing and promiscuous mode: the stack answers for every
-	// destination, so the forwarders see each connection the guest opens.
+	// destination it is given (filter.go): the host address, and what the
+	// floor refuses (which it resets).
 	s.SetSpoofing(1, true)
 	s.SetPromiscuousMode(1, true)
 	sub, err := tcpip.NewSubnet(
@@ -153,7 +164,6 @@ func New(cfg *config.Config) (*Gateway, error) {
 			Subnet:    subnet.Masked(),
 			HostIP:    hostIP,
 			GatewayIP: netip.MustParseAddr(cfg.GatewayIP),
-			HostAddrs: hostAddrs(),
 		},
 		conns:        newRegistry(),
 		said:         newLimiter(10*time.Second, 256),
@@ -161,16 +171,44 @@ func New(cfg *config.Config) (*Gateway, error) {
 		HostLoopback: netip.MustParseAddr("127.0.0.1"),
 		dialTimeout:  time.Duration(cfg.TCPConnectTimeoutSecs) * time.Second,
 	}
-	p, err := socks.Parse(cfg.Exit)
+	g.network.HostAddrs = &g.hostAddrs
+	path, err := config.ExitPath(cfg.Exit)
 	if err != nil {
-		return nil, fmt.Errorf("exit: %w", err)
+		return nil, err
 	}
-	g.exitp.Store(p)
+	g.kiko = newKikoPeer(g, path)
+	g.leases = leasesOf(cfg.StaticLeases)
+	g.gatewayIP = netip.MustParseAddr(cfg.GatewayIP).As4()
+	g.hostIP = [4]byte{255, 255, 255, 255}
+	if hostIP.IsValid() {
+		g.hostIP = hostIP.As4()
+	}
+	last := subnet.Masked().Addr().As4()
+	for i := range 4 {
+		last[i] |= ^net.CIDRMask(subnet.Bits(), 32)[i]
+	}
+	g.broadcast = last
+	g.done = make(chan struct{})
+	g.refreshHostAddrs()
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-g.done:
+				return
+			case <-t.C:
+				g.refreshHostAddrs()
+			}
+		}
+	}()
 	g.floor.Store(cfg.Floor())
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
 	// (nothing of the gateway's own listens on port 53: the guest's DNS
-	// reaches the forwarders, and the exit)
+	// goes to the exit, filter.go)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)
+	g.filter = &filter{g: g, link: link}
+	sw.Connect(g.filter)
 
 	if cfg.DHCP {
 		srv, err := newDHCPServer(&types.Configuration{
@@ -233,34 +271,38 @@ func (g *Gateway) recheck() {
 	}
 }
 
-// hostAddrs lists the host's interface addresses, refreshed at most every
-// two seconds (they change when the host changes networks).
-func hostAddrs() func() []netip.Addr {
-	var (
-		mu   sync.Mutex
-		at   time.Time
-		last []netip.Addr
-	)
-	return func() []netip.Addr {
-		mu.Lock()
-		defer mu.Unlock()
-		if time.Since(at) < 2*time.Second && last != nil {
-			return last
-		}
-		addrs, err := net.InterfaceAddrs()
-		if err != nil {
-			log.Warnf("host addresses: %v", err)
-			return last
-		}
-		out := make([]netip.Addr, 0, len(addrs))
-		for _, a := range addrs {
-			if p, err := netip.ParsePrefix(a.String()); err == nil {
-				out = append(out, p.Addr().Unmap().WithZone(""))
-			}
-		}
-		last, at = out, time.Now()
-		return last
+// refreshHostAddrs takes the host's interface addresses anew (they change
+// when the host changes networks; every two seconds).
+func (g *Gateway) refreshHostAddrs() {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		log.Warnf("host addresses: %v", err)
+		return
 	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			out = append(out, p.Addr().Unmap().WithZone(""))
+		}
+	}
+	g.hostAddrs.Store(&out)
+}
+
+// Close ends what New started that runs by itself.
+func (g *Gateway) Close() {
+	select {
+	case <-g.done:
+	default:
+		close(g.done)
+	}
+	g.kiko.halt()
+}
+
+// Exit is the exit in force.
+func (g *Gateway) Exit() string {
+	g.reconf.Lock()
+	defer g.reconf.Unlock()
+	return g.cfg.Exit
 }
 
 func toAddr(a tcpip.Address) netip.Addr {

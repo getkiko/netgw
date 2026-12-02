@@ -19,9 +19,10 @@
 // table); open connections are tracked so a change of rules (or of the
 // exit) can close them; the outbound connection is closed when the guest's endpoint
 // cannot be made.
-// Changes by Kiko Space: the check is the safety floor, and what it lets
-// through is made through the exit (exit.go); refusals are logged; a UDP
-// flow to the gateway's DNS ends after a short idle time.
+// Changes by Kiko Space: the forwarders get what the filter gives the
+// gateway's stack (filter.go): the host address, carried to the host's
+// loopback on the host ports, and what the floor refuses, reset (TCP) or
+// dropped (UDP) and logged. Nothing goes to the exit from here.
 
 package gateway
 
@@ -50,24 +51,6 @@ import (
 // Most TCP connections being dialled at once.
 const tcpMaxInFlight = 128
 
-// udpExitTimeout bounds opening a UDP flow through the exit: the flow's
-// datagrams wait for it.
-const udpExitTimeout = 10 * time.Second
-
-// DNSIdleTimeout ends a UDP flow to the gateway's DNS after this long
-// without traffic (a resolver's source port is one question or a few):
-// every other flow keeps forwarder.UDPConnTrackTimeout. A variable for
-// tests.
-var DNSIdleTimeout = 10 * time.Second
-
-// udpIdle is how long a UDP flow to dst:port lives without traffic.
-func (g *Gateway) udpIdle(dst netip.Addr, port uint16) time.Duration {
-	if dst == g.network.GatewayIP && port == policy.DNSPort {
-		return DNSIdleTimeout
-	}
-	return forwarder.UDPConnTrackTimeout
-}
-
 func (g *Gateway) target(v policy.Verdict, dst netip.Addr, port uint16) string {
 	if v.ToHostLoopback {
 		dst = g.HostLoopback
@@ -80,24 +63,12 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 		id := r.ID()
 		dst, port := toAddr(id.LocalAddress), id.LocalPort
 		v := g.decide(policy.TCP, dst, port)
-		if !v.Accept {
+		if !v.Accept || !v.ToHostLoopback {
+			// (what the floor lets through to the exit never comes here)
 			r.Complete(true)
 			return
 		}
-		// the exit for this connection; when it is no longer the one in
-		// force once the connection is known, it is closed (below)
-		exit := g.exit()
-		var outbound net.Conn
-		var err error
-		switch {
-		case v.ToHostLoopback:
-			outbound, err = net.DialTimeout("tcp", g.target(v, dst, port), g.dialTimeout)
-		default:
-			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
-			outbound, err = g.dialExitOf(ctx, exit, netip.AddrPortFrom(dst, port))
-			cancel()
-			g.exitFailed(err, policy.TCP, netip.AddrPortFrom(dst, port))
-		}
+		outbound, err := net.DialTimeout("tcp", g.target(v, dst, port), g.dialTimeout)
 		if err != nil {
 			log.Tracef("dial %s: %v", g.target(v, dst, port), err)
 			r.Complete(true)
@@ -123,16 +94,12 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 				outbound.Close()
 			})
 		}
-		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, toHost: v.ToHostLoopback, close: closeBoth})
+		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, toHost: true, close: closeBoth})
 		defer g.conns.remove(key)
 		defer closeBoth()
-		if !v.ToHostLoopback && g.staleExit(exit) {
-			// Reconfigure changed the exit while this one was dialled, and
-			// did not see it to close it
-			return
-		}
 		if g.staleFloor(policy.TCP, dst, port, v) {
-			// or the floor
+			// Reconfigure changed the floor meanwhile, and did not see
+			// this one to close it
 			return
 		}
 		remote := tcpproxy.DialProxy{
@@ -152,7 +119,7 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 		}
 		dst, port := toAddr(id.LocalAddress), id.LocalPort
 		v := g.decide(policy.UDP, dst, port)
-		if !v.Accept {
+		if !v.Accept || !v.ToHostLoopback {
 			return true
 		}
 		var wq waiter.Queue
@@ -166,23 +133,10 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			return false
 		}
 		target := g.target(v, dst, port)
-		exit := g.exit() // as for TCP
-		via := !v.ToHostLoopback
-		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep), idle: g.udpIdle(dst, port)}, func(net.Addr) (net.Conn, error) {
-			if via {
-				ctx, cancel := context.WithTimeout(context.Background(), min(g.dialTimeout, udpExitTimeout))
-				defer cancel()
-				c, err := g.dialExitUDPOf(ctx, exit, netip.AddrPortFrom(dst, port))
-				g.exitFailed(err, policy.UDP, netip.AddrPortFrom(dst, port))
-				if err != nil {
-					// Not a nil *socks.UDPConn in a non-nil net.Conn.
-					return nil, err
-				}
-				return c, nil
-			}
+		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep), idle: forwarder.UDPConnTrackTimeout}, func(net.Addr) (net.Conn, error) {
 			return net.Dial("udp", target)
 		})
-		key := g.conns.add(&conn{proto: policy.UDP, dst: dst, port: port, toHost: v.ToHostLoopback, close: func() { _ = p.Close() }})
+		key := g.conns.add(&conn{proto: policy.UDP, dst: dst, port: port, toHost: true, close: func() { _ = p.Close() }})
 		go func() {
 			p.Run()
 			g.conns.remove(key)
@@ -190,7 +144,7 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			// request (and a new check).
 			ep.Close()
 		}()
-		if via && g.staleExit(exit) || g.staleFloor(policy.UDP, dst, port, v) {
+		if g.staleFloor(policy.UDP, dst, port, v) {
 			_ = p.Close()
 		}
 		return true
@@ -232,7 +186,7 @@ type conn struct {
 	proto policy.Proto
 	dst   netip.Addr
 	port  uint16
-	// toHost: carried to the host's loopback; else through the exit
+	// toHost: carried to the host's loopback (all of them now)
 	toHost bool
 	close  func()
 }

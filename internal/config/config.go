@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
-	"github.com/trycua/cua/libs/cua/netgw/internal/socks"
 )
 
 // Config is one gateway: one virtual network for one VM.
@@ -49,14 +48,16 @@ type Config struct {
 	Control string `json:"control,omitempty"`
 	// Listen is where the VM's network device connects.
 	Listen Listen `json:"listen"`
-	// Exit (socks5://[user:password@]host:port) is where every connection
-	// and UDP flow the safety floor (policy package) lets through goes, by
-	// CONNECT and UDP ASSOCIATE: the VM's own rules, its DNS and its way
-	// out are the exit's (in Kiko Space the VM's inbound of Kiko's core).
-	// The guest's DNS to GatewayIP:53 goes to it as it came (UDP or TCP),
-	// for it to answer. Nothing falls back to the host's own network: when
-	// the exit does not answer, those connections fail. Only the host
-	// address (on HostPorts) keeps a way of its own.
+	// Exit (unix:///<absolute path>) is the socket of a packet inbound
+	// (Kiko's core's "packet": a stream of IP packets, each after its
+	// length) where every packet of the guest the safety floor (policy
+	// package) lets through goes, as it is: the VM's own rules, its DNS and
+	// its way out are the exit's (in Kiko Space the VM's inbound of Kiko's
+	// core); its answers come back to the guest. The guest's DNS to
+	// GatewayIP:53 goes there too, for it to answer. Nothing falls back to
+	// the host's own network: while the exit does not answer, those
+	// packets are dropped (the gateway connects to it again). Only the
+	// host address (on HostPorts) keeps a way of its own.
 	Exit string `json:"exit"`
 	// HostPorts are the ports of the host's loopback the guest reaches at
 	// HostIP (TCP and UDP); every other port of HostIP is refused.
@@ -108,6 +109,15 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &c, nil
+}
+
+// ExitPath is the socket path of exit (unix:///<absolute path>).
+func ExitPath(exit string) (string, error) {
+	path, ok := strings.CutPrefix(exit, "unix://")
+	if !ok || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return "", fmt.Errorf("exit %q: unix:///<absolute path>", exit)
+	}
+	return path, nil
 }
 
 // Floor is the safety floor the configuration says (policy package).
@@ -174,10 +184,10 @@ func (c *Config) Check() error {
 		c.TCPConnectTimeoutSecs = 30
 	}
 	if c.Exit == "" {
-		return fmt.Errorf("exit: none (socks5://host:port)")
+		return fmt.Errorf("exit: none (unix:///path)")
 	}
-	if _, err := socks.Parse(c.Exit); err != nil {
-		return fmt.Errorf("exit: %w", err)
+	if _, err := ExitPath(c.Exit); err != nil {
+		return err
 	}
 	for i, p := range c.HostPorts {
 		if p == 0 || slices.Contains(c.HostPorts[:i], p) {

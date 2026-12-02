@@ -36,10 +36,14 @@ package gateway
 // serving. Should B fail to say "serving" (A gone, or A serving again),
 // B stops serving if A runs, and leaves the files to it.
 //
-// What does not pass: the network stack's state, so
-// the guest's TCP connections that went through the exit are reset (and
-// its UDP flows start anew), and the connections A accepted on the
-// forwards end.
+// The new gateway connects to the exit once it serves (the exit's peer is
+// the last that connected); the old one ended its connection at its
+// pause, and connects again should it serve again.
+//
+// What does not pass: the gateway's stack's state, so the connections to
+// the host ports and those A accepted on the forwards end. The guest's
+// connections through the exit are the exit's: they go on (the packets of
+// the pause aside, which are retransmitted).
 
 import (
 	"bufio"
@@ -323,6 +327,9 @@ func (s *Server) pauseAll() error {
 	}
 	ctl.Close()
 	fw.close()
+	// the exit's connection too: the new gateway's is the exit's peer
+	// from its start
+	s.g.kiko.halt()
 	// the read in progress ends now
 	_ = sock.SetReadDeadline(time.Now())
 	// (the read deadline ends the read in progress; a device loop that
@@ -366,6 +373,7 @@ func (s *Server) resume(files []*os.File) {
 	s.vf = &vfkitConn{UnixConn: sock, peer: s.vf.peer}
 	s.mu.Unlock()
 	go s.serveControl(ctl)
+	s.g.kiko.start()
 	p.next <- true
 	log.Infof("handover undone: this gateway serves the VM's network again")
 }

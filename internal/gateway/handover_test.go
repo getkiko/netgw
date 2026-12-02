@@ -25,8 +25,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
+	"github.com/trycua/cua/libs/cua/netgw/internal/fakekiko"
 	"github.com/trycua/cua/libs/cua/netgw/internal/fakevm"
-	"github.com/trycua/cua/libs/cua/netgw/internal/socks/sockstest"
 )
 
 type handoverRig struct {
@@ -37,17 +37,7 @@ type handoverRig struct {
 	a       *Server
 	aEnded  chan Outcome
 	forward string
-	exit    *sockstest.Server
-}
-
-// shortDir is a folder for sockets (macOS's paths are 104 bytes at most).
-func shortDir(t *testing.T) string {
-	dir, err := os.MkdirTemp("/tmp", "ngw")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	return dir
+	exit    *fakekiko.Kiko
 }
 
 func freePort(t *testing.T) int {
@@ -60,12 +50,11 @@ func freePort(t *testing.T) int {
 }
 
 // newHandoverRig starts gateway A (version "A") for a guest that echoes
-// on port 8080 (published on the host) and whose exit sends everything to
-// an echo server.
+// on port 8080 (published on the host) and whose exit (fakekiko) echoes
+// everything.
 func newHandoverRig(t *testing.T) *handoverRig {
 	dir := shortDir(t)
-	exit := sockstest.Start(t)
-	exit.Map = to("127.0.0.1:" + itoa(echo(t, "127.0.0.1:0")))
+	exit := fakekiko.Start(t, filepath.Join(dir, "k.sock"))
 	r := &handoverRig{t: t, dir: dir, exit: exit, aEnded: make(chan Outcome, 1)}
 	r.forward = "127.0.0.1:" + strconv.Itoa(freePort(t))
 	r.cfg = config.Config{
@@ -77,7 +66,7 @@ func newHandoverRig(t *testing.T) *handoverRig {
 		Forwards:     []config.Forward{{Host: r.forward, Guest: guestIP + ":8080"}},
 		Control:      "unix://" + filepath.Join(dir, "c.sock"),
 		Listen:       config.Listen{Vfkit: "unixgram://" + filepath.Join(dir, "n.sock")},
-		Exit:         "socks5://" + exit.Addr,
+		Exit:         "unix://" + exit.Path,
 	}
 	gw := r.gateway("A", nil)
 	conn, err := transport.ListenUnixgram(r.cfg.Listen.Vfkit)
@@ -169,7 +158,8 @@ func (r *handoverRig) running() {
 func TestHandover(t *testing.T) {
 	r := newHandoverRig(t)
 	r.works("A")
-	// a connection of the guest's through A's stack: A's, not B's
+	// a connection of the guest's through the exit: the exit's, it goes
+	// on
 	old, err := r.vm.DialTCP(netip.MustParseAddrPort(publicIP + ":80"))
 	if err != nil {
 		t.Fatal(err)
@@ -207,11 +197,9 @@ func TestHandover(t *testing.T) {
 		}
 	}
 	r.works("B")
-	// B's stack does not know the guest's connection through A: reset
-	_ = old.SetDeadline(time.Now().Add(5 * time.Second))
-	old.Write([]byte("ping\n"))
-	if _, err := bufio.NewReader(old).ReadString('\n'); err == nil {
-		t.Fatal("the guest's connection through A goes on")
+	roundTrip(t, old)
+	if n := r.exit.Hellos(); n != 2 {
+		t.Fatalf("%d peers said their hello", n)
 	}
 	// B has the guest again in its table once it talked to it
 	if got := r.ask("probe " + guestIP + ":8080"); got != "ok" {

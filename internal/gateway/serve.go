@@ -83,7 +83,8 @@ type pause struct {
 }
 
 // Start serves g on ep: the forwards listen (or go on with the listeners
-// of ep), the control socket answers, the device's frames are read.
+// of ep), the control socket answers, the device's frames are read, and
+// the gateway connects to the exit.
 func (g *Gateway) Start(ep Endpoints) (*Server, error) {
 	fw, err := g.listenForwards(ep.Forwards)
 	if err != nil {
@@ -100,6 +101,9 @@ func (g *Gateway) Start(ep Endpoints) (*Server, error) {
 	if ep.Vfkit != nil {
 		go s.serveVfkit()
 	}
+	// the exit, from now on (a gateway taking another over connects once
+	// it serves: the exit's peer is the last that connected)
+	g.kiko.start()
 	return s, nil
 }
 
@@ -117,6 +121,7 @@ func (s *Server) Wait(ctx context.Context) Outcome {
 	case <-s.finished:
 	}
 	s.cancel()
+	s.g.kiko.halt()
 	if s.outcome != HandedOver {
 		s.mu.Lock()
 		if s.sock != nil {

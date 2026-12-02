@@ -2,14 +2,19 @@ package policy
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"testing"
 )
 
-var testNet = &Network{
-	Subnet:    netip.MustParsePrefix("172.16.0.0/29"),
-	HostIP:    netip.MustParseAddr("172.16.0.6"),
-	HostAddrs: func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("192.168.1.20")} },
-}
+var testNet = func() *Network {
+	n := &Network{
+		Subnet:    netip.MustParsePrefix("172.16.0.0/29"),
+		HostIP:    netip.MustParseAddr("172.16.0.6"),
+		HostAddrs: new(atomic.Pointer[[]netip.Addr]),
+	}
+	n.HostAddrs.Store(&[]netip.Addr{netip.MustParseAddr("192.168.1.20")})
+	return n
+}()
 
 func a(s string) netip.Addr { return netip.MustParseAddr(s) }
 
@@ -95,5 +100,27 @@ func TestTheGatewaysDNSGoesToTheExit(t *testing.T) {
 	// without a gateway address in the network: refused as before
 	if v := f.Decide(testNet, UDP, a("172.16.0.1"), 53); v.Accept {
 		t.Errorf("no gateway address: %+v", v)
+	}
+}
+
+// Decide is asked for every packet: it allocates nothing.
+func TestDecideDoesNotAllocate(t *testing.T) {
+	f := &Floor{HostPorts: []uint16{80}, BlockHostAddrs: true}
+	dst := a("93.184.216.34")
+	if n := testing.AllocsPerRun(1000, func() {
+		f.Decide(testNet, TCP, dst, 443)
+		f.Decide(testNet, UDP, a("192.168.1.20"), 53)
+		f.Decide(testNet, Other, a("127.0.0.1"), 0)
+	}); n != 0 {
+		t.Fatalf("%v allocations", n)
+	}
+}
+
+func BenchmarkDecide(b *testing.B) {
+	f := &Floor{HostPorts: []uint16{80}, BlockHostAddrs: true}
+	dst := a("93.184.216.34")
+	b.ReportAllocs()
+	for b.Loop() {
+		f.Decide(testNet, TCP, dst, 443)
 	}
 }

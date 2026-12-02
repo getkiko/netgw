@@ -26,8 +26,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/trycua/cua/libs/cua/netgw/internal/fakekiko"
 	"github.com/trycua/cua/libs/cua/netgw/internal/fakevm"
-	"github.com/trycua/cua/libs/cua/netgw/internal/socks/sockstest"
 )
 
 func TestMain(m *testing.M) {
@@ -66,32 +66,7 @@ func newRig(t *testing.T) *rig {
 	}
 	forward := ln.Addr().String()
 	ln.Close()
-	echo, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { echo.Close() })
-	go func() {
-		for {
-			c, err := echo.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				buf := make([]byte, 4096)
-				for {
-					n, err := c.Read(buf)
-					c.Write(buf[:n])
-					if err != nil {
-						c.Close()
-						return
-					}
-				}
-			}()
-		}
-	}()
-	exit := sockstest.Start(t)
-	exit.Map = func(string, netip.AddrPort) string { return echo.Addr().String() }
+	exit := fakekiko.Start(t, filepath.Join(dir, "k.sock"))
 	r := &rig{t: t, dir: dir, forward: forward}
 	r.cfg = map[string]any{
 		"subnet":        "172.16.0.0/29",
@@ -102,7 +77,7 @@ func newRig(t *testing.T) *rig {
 		"forwards":      []map[string]string{{"host": forward, "guest": guestIP + ":8080"}},
 		"control":       "unix://" + filepath.Join(dir, "c.sock"),
 		"listen":        map[string]string{"vfkit": "unixgram://" + filepath.Join(dir, "n.sock")},
-		"exit":          "socks5://" + exit.Addr,
+		"exit":          "unix://" + exit.Path,
 		"pid_file":      filepath.Join(dir, "pid"),
 		"log_level":     "info",
 	}

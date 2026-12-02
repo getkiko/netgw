@@ -1,9 +1,10 @@
 package gateway
 
 // End to end without a VM: a guest network stack (gVisor's netstack) on the
-// other end of a stream connection (QEMU's framing) opens connections through the
-// gateway, as a guest kernel would; a test SOCKS5 server (sockstest) is
-// the exit.
+// other end of a stream connection (QEMU's framing) sends its packets
+// through the gateway, as a guest kernel would; a fake packet inbound
+// (fakekiko, which echoes every TCP connection and UDP datagram) is the
+// exit.
 
 import (
 	"bufio"
@@ -12,6 +13,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,12 +25,13 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
+	"github.com/trycua/cua/libs/cua/netgw/internal/fakekiko"
 	"github.com/trycua/cua/libs/cua/netgw/internal/fakevm"
-	"github.com/trycua/cua/libs/cua/netgw/internal/socks/sockstest"
 )
 
 const (
@@ -35,8 +39,9 @@ const (
 	gwIP     = "172.16.0.1"
 	hostIP   = "172.16.0.6"
 	guestMAC = "5a:94:ef:e4:0c:ee"
+	gwMAC    = "5a:94:ef:e4:0c:dd"
 	// A public address: nothing in these tests may reach it for real, the
-	// test exit sends it to a listener on the loopback.
+	// fake exit answers for it.
 	publicIP = "93.184.216.34"
 )
 
@@ -45,26 +50,38 @@ type harness struct {
 	gw    *Gateway
 	guest *stack.Stack
 	cfg   *config.Config
-	// the exit; its Map refuses every destination until a test says
-	// where they go
-	exit *sockstest.Server
+	// the exit
+	kiko *fakekiko.Kiko
+	// the guest's end of its link (QEMU's framing), for frames of the
+	// test's own
+	link net.Conn
 }
 
-// newHarness is a gateway whose exit is a test SOCKS5 server with a user
-// and password, as Kiko Space's sing-box has.
+// shortDir is a folder for sockets (macOS's paths are 104 bytes at most).
+func shortDir(t *testing.T) string {
+	dir, err := os.MkdirTemp("/tmp", "ngw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// newHarness is a gateway whose exit is a fake packet inbound, for a guest
+// at guestIP (its static lease).
 func newHarness(t *testing.T, edit func(*config.Config)) *harness {
 	t.Helper()
-	srv := sockstest.Start(t)
-	srv.User, srv.Pass = "gw", "secret"
-	srv.Map = func(string, netip.AddrPort) string { return "" }
-	h := &harness{t: t, exit: srv}
+	dir := shortDir(t)
+	k := fakekiko.Start(t, filepath.Join(dir, "kiko.sock"))
+	h := &harness{t: t, kiko: k}
 	cfg := &config.Config{
-		Subnet:     "172.16.0.0/29",
-		GatewayIP:  gwIP,
-		GatewayMAC: "5a:94:ef:e4:0c:dd",
-		HostIP:     hostIP,
-		Listen:     config.Listen{Vfkit: "unixgram://unused"},
-		Exit:       "socks5://gw:secret@" + srv.Addr,
+		Subnet:       "172.16.0.0/29",
+		GatewayIP:    gwIP,
+		GatewayMAC:   gwMAC,
+		HostIP:       hostIP,
+		StaticLeases: map[string]string{guestIP: guestMAC},
+		Listen:       config.Listen{Vfkit: "unixgram://unused"},
+		Exit:         "unix://" + k.Path,
 	}
 	if edit != nil {
 		edit(cfg)
@@ -77,6 +94,7 @@ func newHarness(t *testing.T, edit func(*config.Config)) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(gw.Close)
 	h.gw, h.cfg = gw, cfg
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -85,12 +103,20 @@ func newHarness(t *testing.T, edit func(*config.Config)) *harness {
 	// (QEMU's framing: a stream the test can pipe)
 	go func() { _ = gw.sw.Accept(ctx, gwSide, types.QemuProtocol) }()
 	h.guest = guestStack(t, ctx, guestSide)
+	h.link = guestSide
+	gw.kiko.start()
+	h.waitLive()
 	return h
 }
 
-// to sends every destination of the exit to addr.
-func to(addr string) func(string, netip.AddrPort) string {
-	return func(string, netip.AddrPort) string { return addr }
+// waitLive waits for the gateway to be the exit's live peer.
+func (h *harness) waitLive() {
+	h.t.Helper()
+	for end := time.Now().Add(5 * time.Second); !h.gw.kiko.live.Load() || !h.kiko.Live(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			h.t.Fatal("the gateway did not connect to the exit")
+		}
+	}
 }
 
 func udpEcho(t *testing.T) (string, uint16) {
@@ -139,9 +165,7 @@ func guestStack(t *testing.T, ctx context.Context, conn net.Conn) *stack.Stack {
 				return
 			}
 			frame := pkt.ToView().AsSlice()
-			var n [4]byte
-			binary.BigEndian.PutUint32(n[:], uint32(len(frame)))
-			_, err := conn.Write(append(n[:], frame...))
+			err := sendFrame(conn, frame)
 			pkt.DecRef()
 			if err != nil {
 				return
@@ -168,8 +192,20 @@ func guestStack(t *testing.T, ctx context.Context, conn net.Conn) *stack.Stack {
 	return s
 }
 
+// sendFrame sends an Ethernet frame on a link of QEMU's framing.
+func sendFrame(conn net.Conn, frame []byte) error {
+	var n [4]byte
+	binary.BigEndian.PutUint32(n[:], uint32(len(frame)))
+	_, err := conn.Write(append(n[:], frame...))
+	return err
+}
+
 func (h *harness) dialTCP(dst string, port uint16) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return h.dialTCPWithin(dst, port, 5*time.Second)
+}
+
+func (h *harness) dialTCPWithin(dst string, port uint16, d time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	return gonet.DialContextTCP(ctx, h.guest, tcpip.FullAddress{
 		NIC:  1,
@@ -221,6 +257,7 @@ func roundTrip(t *testing.T, c net.Conn) {
 	}
 }
 
+// refused: the connection was reset at once (by the gateway's stack).
 func refused(t *testing.T, err error) {
 	t.Helper()
 	if err == nil {
@@ -231,24 +268,42 @@ func refused(t *testing.T, err error) {
 	}
 }
 
+// noAnswer: a UDP datagram got no answer.
+func noAnswer(t *testing.T, u net.Conn) {
+	t.Helper()
+	_ = u.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := u.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	if n, err := u.Read(buf); err == nil {
+		t.Fatalf("answered: %q", buf[:n])
+	}
+}
+
+func (h *harness) exitSaw(want ...string) {
+	h.t.Helper()
+	if seen := h.kiko.Seen(); !slices.Equal(seen, want) {
+		h.t.Fatalf("the exit saw %v, want %v", seen, want)
+	}
+}
+
 func TestTheFloorRefuses(t *testing.T) {
-	port := echo(t, "127.0.0.1:0")
 	h := newHarness(t, nil)
-	h.exit.Map = to("127.0.0.1:" + itoa(port))
-	for _, dst := range []string{hostIP, "169.254.169.254", "172.16.0.3", gwIP} {
-		_, err := h.dialTCP(dst, port)
+	for _, dst := range []string{"169.254.169.254", "100.100.100.200", "172.16.0.3", "0.1.2.3"} {
+		_, err := h.dialTCP(dst, 80)
 		refused(t, err)
+		u := h.dialUDP(dst, 53)
+		noAnswer(t, u)
+		u.Close()
 	}
-	if seen := h.exit.Seen(); len(seen) != 0 {
-		t.Fatalf("the exit was asked for %v", seen)
-	}
+	h.exitSaw()
 }
 
 func TestTheHostPortsReachTheHostLoopback(t *testing.T) {
 	port := echo(t, "127.0.0.1:0")
 	other := echo(t, "127.0.0.1:0")
-	uaddr, uport := udpEcho(t)
-	_ = uaddr
+	_, uport := udpEcho(t)
 	h := newHarness(t, func(c *config.Config) { c.HostPorts = []uint16{port, uport} })
 	c, err := h.dialTCP(hostIP, port)
 	if err != nil {
@@ -263,17 +318,16 @@ func TestTheHostPortsReachTheHostLoopback(t *testing.T) {
 	if err := udpRoundTrip(t, u); err != nil {
 		t.Fatalf("udp to a host port: %v", err)
 	}
-	if seen := h.exit.Seen(); len(seen) != 0 {
-		t.Fatalf("the host went to the exit: %v", seen)
-	}
+	h.exitSaw()
 }
 
 func TestTheHostsOwnAddress(t *testing.T) {
 	// (not one in the test's own virtual network: a host that is itself a
 	// VM behind such a gateway has 172.16.0.2, the test guest's own)
 	subnet := netip.MustParsePrefix("172.16.0.0/29")
+	h := newHarness(t, nil)
 	var lan netip.Addr
-	for _, a := range hostAddrs()() {
+	for _, a := range *h.gw.hostAddrs.Load() {
 		if a.Is4() && !a.IsLoopback() && !a.IsLinkLocalUnicast() && !subnet.Contains(a) {
 			lan = a
 			break
@@ -282,40 +336,24 @@ func TestTheHostsOwnAddress(t *testing.T) {
 	if !lan.IsValid() {
 		t.Skip("no IPv4 interface address on this host")
 	}
-	port := echo(t, net.JoinHostPort(lan.String(), "0"))
-	h := newHarness(t, nil)
-	h.exit.Map = func(_ string, dst netip.AddrPort) string { return dst.String() }
-	_, err := h.dialTCP(lan.String(), port)
+	_, err := h.dialTCP(lan.String(), 80)
 	refused(t, err)
-	if seen := h.exit.Seen(); len(seen) != 0 {
-		t.Fatalf("the exit was asked for %v", seen)
-	}
+	h.exitSaw()
 
 	off := false
 	h = newHarness(t, func(c *config.Config) { c.BlockHostAddrs = &off })
-	h.exit.Map = func(_ string, dst netip.AddrPort) string { return dst.String() }
-	c, err := h.dialTCP(lan.String(), port)
+	c, err := h.dialTCP(lan.String(), 80)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 	roundTrip(t, c)
-	if seen := h.exit.Seen(); !slices.Equal(seen, []string{"tcp " + lan.String() + ":" + itoa(port)}) {
-		t.Fatalf("the exit saw %v", seen)
-	}
+	h.exitSaw("tcp " + lan.String() + ":80")
 }
 
 // Public and local addresses alike go to the exit, which decides.
 func TestEverythingElseGoesToTheExit(t *testing.T) {
-	port := echo(t, "127.0.0.1:0")
-	uaddr, _ := udpEcho(t)
 	h := newHarness(t, nil)
-	h.exit.Map = func(proto string, _ netip.AddrPort) string {
-		if proto == "udp" {
-			return uaddr
-		}
-		return "127.0.0.1:" + itoa(port)
-	}
 	for _, dst := range []string{publicIP, "10.1.2.3", "192.168.1.1", "100.64.0.1"} {
 		c, err := h.dialTCP(dst, 443)
 		if err != nil {
@@ -329,33 +367,20 @@ func TestEverythingElseGoesToTheExit(t *testing.T) {
 	if err := udpRoundTrip(t, u); err != nil {
 		t.Fatalf("udp through the exit: %v", err)
 	}
-	want := []string{"tcp " + publicIP + ":443", "tcp 10.1.2.3:443", "tcp 192.168.1.1:443", "tcp 100.64.0.1:443", "udp " + publicIP + ":443"}
-	if seen := h.exit.Seen(); !slices.Equal(seen, want) {
-		t.Fatalf("the exit saw %v, want %v", seen, want)
-	}
-}
-
-// An exit that does not answer: no connection, and nothing from the host.
-func TestNoExitNoConnection(t *testing.T) {
-	h := newHarness(t, nil)
-	h.exit.Close()
-	_, err := h.dialTCP(publicIP, 443)
-	refused(t, err)
-}
-
-// The guest's DNS to the gateway's address goes to the exit as it came, by
-// UDP ASSOCIATE and CONNECT to 172.16.0.1:53, for it to answer: the
-// gateway answers none itself. Its other ports stay refused.
-func TestTheGuestsDNSGoesToTheExit(t *testing.T) {
-	port := echo(t, "127.0.0.1:0")
-	uaddr, _ := udpEcho(t)
-	h := newHarness(t, nil)
-	h.exit.Map = func(proto string, _ netip.AddrPort) string {
-		if proto == "udp" {
-			return uaddr
+	h.exitSaw("tcp "+publicIP+":443", "tcp 10.1.2.3:443", "tcp 192.168.1.1:443", "tcp 100.64.0.1:443", "udp "+publicIP+":443")
+	// as they came: the guest's own address is their source
+	for _, ip := range h.kiko.Raw() {
+		if src := netip.AddrFrom4([4]byte(ip[12:16])); src.String() != guestIP {
+			t.Fatalf("a packet from %s", src)
 		}
-		return "127.0.0.1:" + itoa(port)
 	}
+}
+
+// The guest's DNS to the gateway's address goes to the exit as it came,
+// UDP and TCP to 172.16.0.1:53, for it to answer: the gateway answers
+// none itself. Its other ports are the gateway's: refused.
+func TestTheGuestsDNSGoesToTheExit(t *testing.T) {
+	h := newHarness(t, nil)
 	u := h.dialUDP(gwIP, 53)
 	defer u.Close()
 	if err := udpRoundTrip(t, u); err != nil {
@@ -367,59 +392,232 @@ func TestTheGuestsDNSGoesToTheExit(t *testing.T) {
 	}
 	roundTrip(t, c)
 	c.Close()
-	want := []string{"udp " + gwIP + ":53", "tcp " + gwIP + ":53"}
-	if seen := h.exit.Seen(); !slices.Equal(seen, want) {
-		t.Fatalf("the exit saw %v, want %v", seen, want)
-	}
 	_, err = h.dialTCP(gwIP, 80)
 	refused(t, err)
-	if seen := h.exit.Seen(); len(seen) != 2 {
-		t.Fatalf("the exit saw %v", seen)
-	}
+	h.exitSaw("udp "+gwIP+":53", "tcp "+gwIP+":53")
 }
 
-// Without the exit, a question to the gateway's DNS (even a malformed one)
-// gets no answer: the gateway answers nothing itself.
-func TestNoExitNoDNS(t *testing.T) {
+// While the exit does not answer, the guest's packets to it are dropped:
+// no connection, and no reset either.
+func TestNoExitNoConnection(t *testing.T) {
 	h := newHarness(t, nil)
-	h.exit.Close()
-	u := h.dialUDP(gwIP, 53)
-	defer u.Close()
-	_ = u.SetDeadline(time.Now().Add(time.Second))
-	if _, err := u.Write([]byte{1, 2, 3}); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 512)
-	if n, err := u.Read(buf); err == nil {
-		t.Fatalf("answered: % x", buf[:n])
-	}
-}
-
-// A UDP flow to the gateway's DNS ends after a short idle time; another
-// flow keeps the usual one.
-func TestTheDNSFlowEndsSoon(t *testing.T) {
-	was := DNSIdleTimeout
-	DNSIdleTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { DNSIdleTimeout = was })
-	uaddr, _ := udpEcho(t)
-	h := newHarness(t, nil)
-	h.exit.Map = to(uaddr)
-	dns := h.dialUDP(gwIP, 53)
-	defer dns.Close()
-	other := h.dialUDP(publicIP, 443)
-	defer other.Close()
-	for _, u := range []net.Conn{dns, other} {
-		if err := udpRoundTrip(t, u); err != nil {
-			t.Fatal(err)
+	h.kiko.Stop()
+	for end := time.Now().Add(5 * time.Second); h.gw.kiko.live.Load(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("still live")
 		}
 	}
-	if n := h.gw.Open(); n != 2 {
-		t.Fatalf("%d flows open", n)
+	_, err := h.dialTCPWithin(publicIP, 443, time.Second)
+	if err == nil || strings.Contains(err.Error(), "refused") {
+		t.Fatalf("%v", err)
 	}
-	for end := time.Now().Add(3 * time.Second); h.gw.Open() != 1 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	u := h.dialUDP(gwIP, 53)
+	defer u.Close()
+	noAnswer(t, u)
+}
+
+// The exit restarts (or ends the connection): the gateway connects again,
+// and the guest's new connections go through.
+func TestTheGatewayConnectsAgain(t *testing.T) {
+	h := newHarness(t, nil)
+	h.kiko.Kick()
+	for end := time.Now().Add(5 * time.Second); h.gw.kiko.connects.Load() < 2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("not connected again after a kick")
+		}
 	}
-	if n := h.gw.Open(); n != 1 {
-		t.Fatalf("%d flows open after the DNS flow's idle time", n)
+	h.waitLive()
+	h.kiko.Stop()
+	time.Sleep(300 * time.Millisecond)
+	h.kiko.Restart()
+	h.waitLive()
+	if n := h.gw.kiko.connects.Load(); n != 3 {
+		t.Fatalf("%d connections", n)
+	}
+	c, err := h.dialTCP(publicIP, 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c)
+	c.Close()
+}
+
+// frame is an Ethernet frame from the guest to the gateway.
+func frame(typ tcpip.NetworkProtocolNumber, payload []byte) []byte {
+	mac := func(s string) tcpip.LinkAddress { hw, _ := net.ParseMAC(s); return tcpip.LinkAddress(hw) }
+	b := make([]byte, header.EthernetMinimumSize+len(payload))
+	header.Ethernet(b).Encode(&header.EthernetFields{Type: typ, SrcAddr: mac(guestMAC), DstAddr: mac(gwMAC)})
+	copy(b[header.EthernetMinimumSize:], payload)
+	return b
+}
+
+// udpPacket is an IPv4 UDP packet.
+func udpPacket(src, dst string, srcPort, dstPort uint16, payload []byte) []byte {
+	b := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+len(payload))
+	ip := header.IPv4(b)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(b)),
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(netip.MustParseAddr(src).As4()),
+		DstAddr:     tcpip.AddrFrom4(netip.MustParseAddr(dst).As4()),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	u := header.UDP(b[header.IPv4MinimumSize:])
+	u.Encode(&header.UDPFields{SrcPort: srcPort, DstPort: dstPort, Length: uint16(header.UDPMinimumSize + len(payload))})
+	copy(b[header.IPv4MinimumSize+header.UDPMinimumSize:], payload)
+	return b
+}
+
+// A packet from an address the guest was not leased, and one that is not
+// IPv4, are dropped: the exit sees neither.
+func TestSpoofedAndIPv6AreDropped(t *testing.T) {
+	h := newHarness(t, nil)
+	if err := sendFrame(h.link, frame(header.IPv4ProtocolNumber, udpPacket("172.16.0.3", publicIP, 1000, 443, []byte("spoof")))); err != nil {
+		t.Fatal(err)
+	}
+	v6 := make([]byte, header.IPv6MinimumSize+8)
+	v6[0] = 6 << 4
+	if err := sendFrame(h.link, frame(header.IPv6ProtocolNumber, v6)); err != nil {
+		t.Fatal(err)
+	}
+	// and then one of the guest's own
+	if err := sendFrame(h.link, frame(header.IPv4ProtocolNumber, udpPacket(guestIP, publicIP, 1000, 443, []byte("own")))); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); len(h.kiko.Raw()) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the guest's own packet did not reach the exit")
+		}
+	}
+	// (the guest answers the echo of its own with an ICMP "port
+	// unreachable": nothing listens there)
+	var udp int
+	for _, ip := range h.kiko.Raw() {
+		if src := netip.AddrFrom4([4]byte(ip[12:16])); src.String() != guestIP {
+			t.Fatalf("a packet from %s", src)
+		}
+		if ip[9] == uint8(header.UDPProtocolNumber) {
+			udp++
+			if !strings.HasSuffix(string(ip), "own") {
+				t.Fatalf("% x", ip)
+			}
+		}
+	}
+	if udp != 1 {
+		t.Fatalf("%d UDP packets", udp)
+	}
+	if n := h.gw.filter.dropped.Load(); n != 2 {
+		t.Fatalf("%d dropped", n)
+	}
+}
+
+// From the exit, only IPv4 packets to the guest's lease, no longer than
+// the MTU, reach the guest.
+func TestTheExitsPacketsAreChecked(t *testing.T) {
+	h := newHarness(t, nil)
+	u, err := gonet.DialUDP(h.guest, &tcpip.FullAddress{NIC: 1, Port: 9999}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	// (the switch learns where the guest is from its frames)
+	out := h.dialUDP(publicIP, 443)
+	if err := udpRoundTrip(t, out); err != nil {
+		t.Fatal(err)
+	}
+	out.Close()
+	h.kiko.Send(udpPacket(publicIP, "172.16.0.3", 53, 9999, []byte("not yours")))
+	h.kiko.Send(udpPacket(publicIP, guestIP, 53, 9999, make([]byte, 1600)))
+	h.kiko.Send([]byte{0x60, 0, 0, 0})
+	h.kiko.Send(udpPacket(publicIP, guestIP, 53, 9999, []byte("yours")))
+	_ = u.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := u.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "yours" {
+		t.Fatalf("%q %v", buf[:n], err)
+	}
+	if got := h.gw.filter.refusedFromExit.Load(); got != 3 {
+		t.Fatalf("%d refused", got)
+	}
+}
+
+// Where each packet of the guest goes, by its header alone.
+func TestTheWay(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.HostPorts = []uint16{5432} })
+	tcpTo := func(src, dst string, port uint16) []byte {
+		b := udpPacket(src, dst, 1000, port, nil)
+		b[9] = uint8(header.TCPProtocolNumber)
+		return b
+	}
+	icmpTo := func(dst string) []byte {
+		b := udpPacket(guestIP, dst, 0, 0, nil)
+		b[9] = uint8(header.ICMPv4ProtocolNumber)
+		return b
+	}
+	fragment := func(b []byte) []byte {
+		b = slices.Clone(b)
+		binary.BigEndian.PutUint16(b[6:8], 100)
+		return b
+	}
+	for name, c := range map[string]struct {
+		ip   []byte
+		want way
+	}{
+		"short":                 {[]byte{0x45, 0}, dropped},
+		"not v4":                {[]byte{0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, dropped},
+		"dhcp discover":         {udpPacket("0.0.0.0", "255.255.255.255", 68, 67, nil), toStack},
+		"subnet broadcast":      {udpPacket(guestIP, "172.16.0.7", 68, 67, nil), toStack},
+		"spoofed":               {udpPacket("172.16.0.3", publicIP, 1000, 443, nil), dropped},
+		"spoofed public":        {udpPacket("8.8.8.8", publicIP, 1000, 443, nil), dropped},
+		"dns udp":               {udpPacket(guestIP, gwIP, 1000, 53, nil), toExit},
+		"dns tcp":               {tcpTo(guestIP, gwIP, 53), toExit},
+		"dns fragment":          {fragment(udpPacket(guestIP, gwIP, 1000, 53, nil)), toExit},
+		"gateway tcp":           {tcpTo(guestIP, gwIP, 80), toStack},
+		"gateway dhcp":          {udpPacket(guestIP, gwIP, 68, 67, nil), toStack},
+		"gateway ping":          {icmpTo(gwIP), toStack},
+		"host port":             {tcpTo(guestIP, hostIP, 5432), toStack},
+		"host other port":       {tcpTo(guestIP, hostIP, 22), toStack},
+		"public tcp":            {tcpTo(guestIP, publicIP, 443), toExit},
+		"public udp":            {udpPacket(guestIP, publicIP, 1000, 443, nil), toExit},
+		"public ping":           {icmpTo(publicIP), toExit},
+		"public fragment":       {fragment(tcpTo(guestIP, publicIP, 443)), toExit},
+		"refused tcp":           {tcpTo(guestIP, "127.0.0.1", 80), toStack},
+		"refused udp":           {udpPacket(guestIP, "169.254.169.254", 1000, 80, nil), toStack},
+		"refused ping":          {icmpTo("127.0.0.1"), dropped},
+		"refused fragment":      {fragment(tcpTo(guestIP, "169.254.169.254", 80)), toStack},
+		"another in the subnet": {tcpTo(guestIP, "172.16.0.3", 80), toStack},
+		"multicast":             {udpPacket(guestIP, "224.0.0.251", 5353, 5353, nil), toStack},
+	} {
+		if got := h.gw.way(c.ip); got != c.want {
+			t.Errorf("%s: %d, want %d", name, got, c.want)
+		}
+	}
+	public := tcpTo(guestIP, publicIP, 443)
+	if n := testing.AllocsPerRun(1000, func() { h.gw.way(public) }); n != 0 {
+		t.Fatalf("%v allocations", n)
+	}
+}
+
+func BenchmarkTheWay(b *testing.B) {
+	dir, _ := os.MkdirTemp("/tmp", "ngw")
+	defer os.RemoveAll(dir)
+	cfg := &config.Config{Subnet: "172.16.0.0/29", GatewayIP: gwIP, GatewayMAC: gwMAC, HostIP: hostIP,
+		StaticLeases: map[string]string{guestIP: guestMAC}, Listen: config.Listen{Vfkit: "unixgram://unused"},
+		Exit: "unix://" + filepath.Join(dir, "kiko.sock")}
+	if err := cfg.Check(); err != nil {
+		b.Fatal(err)
+	}
+	gw, err := New(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer gw.Close()
+	ip := udpPacket(guestIP, publicIP, 1000, 443, nil)
+	ip[9] = uint8(header.TCPProtocolNumber)
+	b.ReportAllocs()
+	for b.Loop() {
+		gw.way(ip)
 	}
 }
 
@@ -445,22 +643,13 @@ func closed(t *testing.T, c net.Conn) {
 	}
 }
 
-// The exit is changed under a running gateway: new connections and
-// questions go the new way, and the open ones made through the old exit
-// are closed; those to the host's loopback stay.
+// The exit is changed under a running gateway: it connects to the new
+// one, where the guest's packets go from then on; the connections to the
+// host's loopback stay.
 func TestTheExitIsChangedWhileRunning(t *testing.T) {
 	port := echo(t, "127.0.0.1:0")
 	h := newHarness(t, func(c *config.Config) { c.HostPorts = []uint16{port} })
-	h.exit.Map = to("127.0.0.1:" + itoa(port))
-	b := sockstest.Start(t)
-	b.Map = to("127.0.0.1:" + itoa(port))
-
-	old, err := h.dialTCP(publicIP, 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer old.Close()
-	roundTrip(t, old)
+	b := fakekiko.Start(t, filepath.Join(shortDir(t), "b.sock"))
 	host, err := h.dialTCP(hostIP, port)
 	if err != nil {
 		t.Fatal(err)
@@ -470,17 +659,20 @@ func TestTheExitIsChangedWhileRunning(t *testing.T) {
 	if mark != "ok "+Mark(h.cfg) {
 		t.Fatalf("the mark: %s", mark)
 	}
-
 	if h.reconfigure(func(*config.Config) {}) {
 		t.Fatal("the same configuration counted as a change")
 	}
-	if !h.reconfigure(func(c *config.Config) { c.Exit = "socks5://" + b.Addr }) {
+	if !h.reconfigure(func(c *config.Config) { c.Exit = "unix://" + b.Path }) {
 		t.Fatal("another exit did not count as a change")
 	}
 	if got := h.gw.probe("mark"); got == mark {
 		t.Fatalf("the mark stayed %s", got)
 	}
-	closed(t, old)
+	for end := time.Now().Add(5 * time.Second); !b.Live(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the gateway did not connect to the new exit")
+		}
+	}
 	roundTrip(t, host)
 	c, err := h.dialTCP(publicIP, 443)
 	if err != nil {
@@ -488,10 +680,10 @@ func TestTheExitIsChangedWhileRunning(t *testing.T) {
 	}
 	roundTrip(t, c)
 	c.Close()
-	if len(h.exit.Seen()) != 1 || len(b.Seen()) != 1 {
-		t.Fatalf("the exits saw %v and %v", h.exit.Seen(), b.Seen())
+	if len(h.kiko.Seen()) != 0 || len(b.Seen()) != 1 {
+		t.Fatalf("the exits saw %v and %v", h.kiko.Seen(), b.Seen())
 	}
-	if _, err := h.gw.Reconfigure(&config.Config{Exit: "http://127.0.0.1:1"}); err == nil {
+	if _, err := h.gw.Reconfigure(&config.Config{Exit: "socks5://127.0.0.1:1"}); err == nil {
 		t.Fatal("an exit that is none was taken")
 	}
 	if _, err := h.gw.Reconfigure(&config.Config{}); err == nil {
@@ -527,20 +719,6 @@ func TestTheHostPortsAreChangedWhileRunning(t *testing.T) {
 	refused(t, err)
 }
 
-// A connection decided with an exit that was replaced before it was
-// registered is closed, not carried the old way.
-func TestAConnectionOfTheOldExitIsStale(t *testing.T) {
-	h := newHarness(t, nil)
-	e := h.gw.exit()
-	if h.gw.staleExit(e) {
-		t.Fatal("the exit in force is stale")
-	}
-	h.reconfigure(func(c *config.Config) { c.Exit = "socks5://127.0.0.1:1" })
-	if !h.gw.staleExit(e) {
-		t.Fatal("the old exit is not stale")
-	}
-}
-
 func TestTheLimiter(t *testing.T) {
 	l := newLimiter(10*time.Second, 2)
 	now := time.Unix(1000, 0)
@@ -568,7 +746,6 @@ func TestForwardsReachTheGuest(t *testing.T) {
 	ln.Close()
 	h := newHarness(t, func(c *config.Config) {
 		c.Forwards = []config.Forward{{Host: "127.0.0.1:" + strconv.Itoa(hostPort), Guest: guestIP + ":8080"}}
-		c.StaticLeases = map[string]string{guestIP: guestMAC}
 	})
 	srv, err := h.gw.Start(Endpoints{})
 	if err != nil {
