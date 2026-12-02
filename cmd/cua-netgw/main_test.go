@@ -339,3 +339,81 @@ func TestATakeoverNotDoneIsUndone(t *testing.T) {
 		t.Fatalf("A said: %s", a.out)
 	}
 }
+
+// A B whose "serving" the old gateway does not hear while the old one
+// runs (it serves again) stops, and leaves it its files. The old gateway
+// is the test: it sends its sockets, says "commit" and closes.
+func TestTakeoverNotHeardStops(t *testing.T) {
+	r := newRig(t)
+	vf, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: filepath.Join(r.dir, "n.sock"), Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vf.Close()
+	ctl, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(r.dir, "c.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.Close()
+	fw, err := net.Listen("tcp", r.forward)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fw.Close()
+	var fds []int
+	for _, c := range []interface {
+		File() (*os.File, error)
+	}{vf, ctl, fw.(*net.TCPListener)} {
+		f, err := c.File()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		fds = append(fds, int(f.Fd()))
+	}
+	state, _ := json.Marshal(map[string]any{
+		"protocol": 1,
+		"peer":     filepath.Join(r.dir, "l.sock"),
+		"pid":      os.Getpid(),
+		"version":  "A",
+		"network": map[string]any{
+			"subnet": "172.16.0.0/29", "gateway_ip": gwIP, "gateway_mac": "5a:94:ef:e4:0c:dd",
+			"host_ip": "172.16.0.6", "mtu": 1500,
+			"static_leases": map[string]string{guestIP: guestMAC},
+			"forwards":      []map[string]string{{"host": r.forward, "guest": guestIP + ":8080"}},
+		},
+	})
+	b := r.start("B", "-takeover")
+	ctl.SetDeadline(time.Now().Add(10 * time.Second))
+	c, err := ctl.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := bufio.NewReader(c)
+	if line, _ := rd.ReadString('\n'); line != "handover 1\n" {
+		t.Fatalf("B said %q", line)
+	}
+	if _, _, err := c.WriteMsgUnix(append(state, '\n'), syscall.UnixRights(fds...), nil); err != nil {
+		t.Fatal(err)
+	}
+	if line, _ := rd.ReadString('\n'); line != "ready\n" {
+		t.Fatalf("B said %q: %s", line, b.out)
+	}
+	fmt.Fprint(c, "commit\n")
+	c.Close()
+	err = exited(t, b, 10*time.Second)
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || !strings.Contains(b.out.String(), "did not hear") {
+		t.Fatalf("B: %v: %s", err, b.out)
+	}
+	for _, f := range []string{"n.sock", "c.sock"} {
+		if _, err := os.Stat(filepath.Join(r.dir, f)); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+	}
+	for _, f := range []string{"pid", "pid.tmp"} {
+		if _, err := os.Stat(filepath.Join(r.dir, f)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: %v", f, err)
+		}
+	}
+}

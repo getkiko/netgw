@@ -9,6 +9,7 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -177,7 +178,7 @@ func TestHandover(t *testing.T) {
 	roundTrip(t, old)
 
 	b := r.gateway("B", nil)
-	took, err := b.TakeOver()
+	took, err := b.TakeOver(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +232,7 @@ func TestNoHandoverToAnotherNetwork(t *testing.T) {
 			c.Forwards = []config.Forward{{Host: "127.0.0.1:" + strconv.Itoa(freePort(t)), Guest: guestIP + ":8080"}}
 		},
 	} {
-		_, err := r.gateway("B", edit).TakeOver()
+		_, err := r.gateway("B", edit).TakeOver(context.Background(), nil)
 		if err == nil || !strings.Contains(err.Error(), "the network differs ("+what+")") {
 			t.Fatalf("%s: %v", what, err)
 		}
@@ -301,7 +302,7 @@ func TestAHandoverNotTakenIsUndone(t *testing.T) {
 	r.works("A")
 	// and once more, taken for real
 	b := r.gateway("B", nil)
-	took, err := b.TakeOver()
+	took, err := b.TakeOver(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,4 +330,79 @@ func TestIdentity(t *testing.T) {
 	if d := identityOf(a).differs(identityOf(b)); d != "host_ip, mtu" {
 		t.Fatalf("differs: %s", d)
 	}
+}
+
+// A, once it sent "commit", waits for B's word however long it takes (B
+// may serve from then on); B's going without it has A serve again.
+func TestAfterCommitAWaitsForB(t *testing.T) {
+	old := HandoverTimeout
+	HandoverTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { HandoverTimeout = old })
+	r := newHandoverRig(t)
+	fakeB(t, r, func(c *net.UnixConn, rd *bufio.Reader) {
+		fmt.Fprintln(c, "ready")
+		if line, _ := rd.ReadString('\n'); line != "commit\n" {
+			t.Fatalf("A said %q", line)
+		}
+		time.Sleep(4 * HandoverTimeout)
+		r.a.mu.Lock()
+		paused := r.a.paused != nil
+		r.a.mu.Unlock()
+		if !paused {
+			t.Error("A serves again while B may serve")
+		}
+		r.running()
+	})
+	time.Sleep(200 * time.Millisecond)
+	r.running()
+	r.works("A")
+}
+
+// A B that refuses for its own reasons (a context that ended, its pid
+// file) refuses before "ready": A was never paused.
+func TestTakeOverRefusesBeforeReady(t *testing.T) {
+	r := newHandoverRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.gateway("B", nil).TakeOver(ctx, nil); err == nil || !strings.Contains(err.Error(), "stopping") {
+		t.Fatalf("an ended context: %v", err)
+	}
+	r.running()
+	r.works("A")
+	if _, err := r.gateway("B", nil).TakeOver(context.Background(), func() error { return errors.New("pid file: no room") }); err == nil || !strings.Contains(err.Error(), "no room") {
+		t.Fatalf("ready failing: %v", err)
+	}
+	r.running()
+	r.works("A")
+}
+
+// A pause of a server whose VM went (its device loop ended) does not
+// wait for that loop.
+func TestPauseOfAnEndedServer(t *testing.T) {
+	dir := shortDir(t)
+	h := newHarness(t, nil)
+	conn, err := transport.ListenUnixgram("unixgram://" + filepath.Join(dir, "n.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", filepath.Join(dir, "c.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := h.gw.Start(Endpoints{Vfkit: conn, Control: ln})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.finish(VMGone)
+	done := make(chan error, 1)
+	go func() { done <- s.pauseAll() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("paused")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pause waits")
+	}
+	s.Wait(canceled())
 }

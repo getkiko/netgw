@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -24,7 +25,9 @@ func (t *Takeover) Serving() error { return nil }
 
 func (t *Takeover) Abandon() {}
 
+func (t *Takeover) OldRuns() bool { return false }
+
 // TakeOver: none on Windows.
-func (g *Gateway) TakeOver() (*Takeover, error) {
+func (g *Gateway) TakeOver(context.Context, func() error) (*Takeover, error) {
 	return nil, errors.New("a handover takes macOS")
 }

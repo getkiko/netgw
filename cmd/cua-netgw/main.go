@@ -83,11 +83,43 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	// The pid file says the gateway listens (cua waits for it); written
+	// beside it first, then put in place. A gateway that takes another's
+	// sockets over writes it before it says it is ready, and puts it in
+	// place once it serves them.
+	pidTmp := ""
+	writePID := func() error {
+		if cfg.PIDFile == "" {
+			return nil
+		}
+		tmp := cfg.PIDFile + ".tmp"
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			return fmt.Errorf("pid file: %w", err)
+		}
+		pidTmp = tmp
+		return nil
+	}
+	placePID := func() error {
+		if pidTmp == "" {
+			return nil
+		}
+		if err := os.Rename(pidTmp, cfg.PIDFile); err != nil {
+			return fmt.Errorf("pid file: %w", err)
+		}
+		return nil
+	}
+	dropPID := func() {
+		if pidTmp != "" {
+			os.Remove(pidTmp)
+		}
+	}
+
 	var ep gateway.Endpoints
 	var took *gateway.Takeover
 	if *takeover {
 		// nothing of the running gateway's is removed should this fail
-		if took, err = gw.TakeOver(); err != nil {
+		if took, err = gw.TakeOver(ctx, writePID); err != nil {
+			dropPID()
 			return fmt.Errorf("takeover: %w", err)
 		}
 		ep = took.Endpoints
@@ -107,8 +139,11 @@ func run() error {
 		if took != nil {
 			// the running gateway takes its sockets back
 			took.Abandon()
+			dropPID()
 		} else {
-			ep.Vfkit.Close()
+			if ep.Vfkit != nil {
+				ep.Vfkit.Close()
+			}
 			if ep.Control != nil {
 				ep.Control.Close()
 			}
@@ -117,10 +152,30 @@ func run() error {
 		return err
 	}
 	if took != nil {
-		if err := took.Serving(); err != nil {
-			log.Warnf("takeover: the old gateway was not told: %v", err)
+		if err := took.Serving(); err != nil && took.OldRuns() {
+			// the old gateway serves again: this one stops, and leaves
+			// it its files
+			cancel()
+			srv.Wait(ctx)
+			dropPID()
+			return fmt.Errorf("takeover: the old gateway did not hear that this one serves (%v): it goes on", err)
+		}
+		if err := placePID(); err != nil {
+			// (the VM's network goes on all the same)
+			log.Errorf("%v", err)
 		}
 		log.Infof("took over from cua-netgw %s (process %d): cua-netgw %s serves the VM's network", took.FromVersion, took.FromPID, version)
+	} else {
+		err := writePID()
+		if err == nil {
+			err = placePID()
+		}
+		if err != nil {
+			cancel()
+			srv.Wait(ctx)
+			remove()
+			return err
+		}
 	}
 	log.Infof("exit: %s", gw.Exit())
 
@@ -138,32 +193,15 @@ func run() error {
 		}
 	}()
 
-	// The pid file says the gateway listens (cua waits for it); after a
-	// takeover it names this one.
-	if cfg.PIDFile != "" {
-		tmp := cfg.PIDFile + ".tmp"
-		err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600)
-		if err == nil {
-			err = os.Rename(tmp, cfg.PIDFile)
-		}
-		if err != nil && took == nil {
-			cancel()
-			srv.Wait(ctx)
-			remove()
-			return fmt.Errorf("pid file: %w", err)
-		}
-		if err != nil {
-			// (the VM's network goes on all the same)
-			log.Errorf("pid file: %v", err)
-		}
-	}
 	switch srv.Wait(ctx) {
 	case gateway.HandedOver:
 		// the sockets and the pid file are the new gateway's
 		return nil
-	case gateway.VMGone:
-		// The VM is gone: so is its network.
+	case gateway.Failed:
+		remove()
+		return srv.Err()
 	}
+	// stopped, or the VM is gone: so is its network
 	remove()
 	return nil
 }
@@ -171,21 +209,25 @@ func run() error {
 // listen opens the endpoints of cfg anew.
 func listen(cfg *config.Config) (gateway.Endpoints, error) {
 	var ep gateway.Endpoints
-	conn, err := transport.ListenUnixgram(cfg.Listen.Vfkit)
-	if err != nil {
-		return ep, fmt.Errorf("listen %s: %w", cfg.Listen.Vfkit, err)
+	if cfg.Listen.Vfkit != "" {
+		conn, err := transport.ListenUnixgram(cfg.Listen.Vfkit)
+		if err != nil {
+			return ep, fmt.Errorf("listen %s: %w", cfg.Listen.Vfkit, err)
+		}
+		uc, ok := any(conn).(*net.UnixConn)
+		if !ok {
+			conn.Close()
+			return ep, fmt.Errorf("listen %s: not a unix socket", cfg.Listen.Vfkit)
+		}
+		ep.Vfkit = uc
 	}
-	uc, ok := any(conn).(*net.UnixConn)
-	if !ok {
-		conn.Close()
-		return ep, fmt.Errorf("listen %s: not a unix socket", cfg.Listen.Vfkit)
-	}
-	ep.Vfkit = uc
 	if cfg.Control != "" {
 		ln, err := transport.Listen(cfg.Control)
 		if err != nil {
-			conn.Close()
-			os.Remove(endpointPath(cfg.Listen.Vfkit, "unixgram"))
+			if ep.Vfkit != nil {
+				ep.Vfkit.Close()
+				os.Remove(endpointPath(cfg.Listen.Vfkit, "unixgram"))
+			}
 			return ep, fmt.Errorf("listen %s: %w", cfg.Control, err)
 		}
 		ep.Control = ln

@@ -46,6 +46,8 @@ const (
 	// HandedOver: another gateway serves the endpoints now; they are its
 	// own (nothing is to be removed).
 	HandedOver
+	// Failed: the device's greeting could not be read (Err says why).
+	Failed
 )
 
 // Server serves a gateway on its endpoints (Start).
@@ -70,6 +72,7 @@ type Server struct {
 	end      sync.Once
 	finished chan struct{}
 	outcome  Outcome
+	err      error
 }
 
 type pause struct {
@@ -135,6 +138,16 @@ func (s *Server) finish(o Outcome) {
 	})
 }
 
+func (s *Server) fail(err error) {
+	s.end.Do(func() {
+		s.outcome, s.err = Failed, err
+		close(s.finished)
+	})
+}
+
+// Err is why the server Failed.
+func (s *Server) Err() error { return s.err }
+
 func (s *Server) ended() bool {
 	select {
 	case <-s.finished:
@@ -155,15 +168,13 @@ func (s *Server) serveVfkit() {
 		c, err := transport.AcceptVfkit(sock)
 		if err != nil {
 			if s.ctx.Err() == nil {
-				log.Warnf("vfkit: %v", err)
-				s.finish(VMGone)
+				s.fail(fmt.Errorf("vfkit: %w", err))
 			}
 			return
 		}
 		peer, ok := c.RemoteAddr().(*net.UnixAddr)
 		if !ok {
-			log.Warnf("vfkit: the device's address is %v", c.RemoteAddr())
-			s.finish(VMGone)
+			s.fail(fmt.Errorf("vfkit: the device's address is %v", c.RemoteAddr()))
 			return
 		}
 		s.mu.Lock()

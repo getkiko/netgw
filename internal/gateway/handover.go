@@ -22,16 +22,28 @@ package gateway
 //	B: serving       (it does both)
 //	A exits.
 //
-// A only takes it from a process of its own user. Until "commit" nothing
-// of A changed; after it, A takes its endpoints back unless B says
-// "serving" (B gone, or wrong): the device's frames that came meanwhile
-// wait in the socket. What does not pass: the network stack's state, so
+// A only takes it from a process of its own user. B's whole exchange up
+// to "ready" and "commit" has one time limit (HandoverTimeout); so has
+// A's up to its "commit". Until "commit" nothing of A changed.
+//
+// The commit point is B's reading of "commit": from then on B serves.
+// A, which no longer reads nor accepts once it sent it, waits for B's
+// word without a limit: "serving", and it exits; or the connection's
+// end, which B makes only without serving (it ended, or it gave the
+// endpoints back), and A serves again, from its copies (the device's
+// frames that came meanwhile wait in the socket). So at no time do both
+// serve, and a B that never answers leaves A paused rather than both
+// serving. Should B fail to say "serving" (A gone, or A serving again),
+// B stops serving if A runs, and leaves the files to it.
+//
+// What does not pass: the network stack's state, so
 // the guest's TCP connections that went through the exit are reset (and
 // its UDP flows start anew), and the connections A accepted on the
 // forwards end.
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,8 +66,9 @@ import (
 // HandoverProtocol is the version of the exchange above.
 const HandoverProtocol = 1
 
-// HandoverTimeout bounds each wait for the other side's next message.
-var HandoverTimeout = 5 * time.Second
+// HandoverTimeout bounds B's exchange up to "commit", and A's up to its
+// "commit" (not its wait for "serving").
+var HandoverTimeout = 4 * time.Second
 
 // handoverState is what A says of itself.
 type handoverState struct {
@@ -208,12 +221,14 @@ func (s *Server) handOver(c net.Conn, r *bufio.Reader, arg string) {
 	}
 	// from here on, A neither reads nor accepts
 	if err := s.pauseAll(); err != nil {
-		log.Warnf("handover: %v; this one goes on", err)
-		s.resume(files)
+		// (the VM went: nothing to hand over, nor to serve)
+		log.Warnf("handover: %v", err)
 		return
 	}
-	_ = c.SetDeadline(time.Now().Add(HandoverTimeout))
 	if _, err = io.WriteString(c, "commit\n"); err == nil {
+		// B serves from its reading of "commit": its word, or its end,
+		// without a limit (above)
+		_ = c.SetDeadline(time.Time{})
 		line, err = r.ReadString('\n')
 	}
 	if line = strings.TrimSpace(line); line != "serving" {
@@ -310,13 +325,13 @@ func (s *Server) pauseAll() error {
 	fw.close()
 	// the read in progress ends now
 	_ = sock.SetReadDeadline(time.Now())
+	// (the read deadline ends the read in progress; a device loop that
+	// ended before the pause ended the server)
 	select {
 	case <-p.stopped:
 		return nil
 	case <-s.finished:
 		return errors.New("the VM disconnected")
-	case <-time.After(2 * time.Second):
-		return errors.New("the VM's frames are still being read")
 	}
 }
 
@@ -440,12 +455,19 @@ type Takeover struct {
 }
 
 // Serving tells the old gateway that this one serves the endpoints (it
-// exits then). Call it once Start served them.
+// exits then). Call it once Start served them. An error: the old gateway
+// did not hear it (it ended, or serves again: OldRuns says which).
 func (t *Takeover) Serving() error {
 	defer t.conn.Close()
 	_ = t.conn.SetDeadline(time.Now().Add(HandoverTimeout))
 	_, err := io.WriteString(t.conn, "serving\n")
 	return err
+}
+
+// OldRuns reports whether the old gateway's process runs.
+func (t *Takeover) OldRuns() bool {
+	err := syscall.Kill(t.FromPID, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // Abandon gives the endpoints back to the old gateway (Start failed).
@@ -460,9 +482,10 @@ func (t *Takeover) Abandon() {
 }
 
 // TakeOver is B's side: it asks the gateway at the control socket of g's
-// configuration for its endpoints. An error leaves the old gateway as it
-// was (or as it is again: it took them back).
-func (g *Gateway) TakeOver() (*Takeover, error) {
+// configuration for its endpoints. ready runs before B says "ready" (an
+// error refuses). An error leaves the old gateway as it was (or as it is
+// again: it took them back); so does ctx ending before "ready".
+func (g *Gateway) TakeOver(ctx context.Context, ready func() error) (*Takeover, error) {
 	path, ok := strings.CutPrefix(g.cfg.Control, "unix://")
 	if !ok {
 		return nil, errors.New("a handover takes a unix control socket")
@@ -478,6 +501,7 @@ func (g *Gateway) TakeOver() (*Takeover, error) {
 			conn.Close()
 		}
 	}()
+	// one limit for the whole exchange
 	_ = conn.SetDeadline(time.Now().Add(HandoverTimeout))
 	if _, err := fmt.Fprintf(conn, "handover %d\n", HandoverProtocol); err != nil {
 		return nil, fmt.Errorf("the running gateway: %w", err)
@@ -533,11 +557,20 @@ func (g *Gateway) TakeOver() (*Takeover, error) {
 	if err != nil {
 		return nil, refuse(err.Error())
 	}
+	if err := ctx.Err(); err != nil {
+		closeEndpoints(sock, ctl, fws)
+		return nil, refuse("this gateway is stopping")
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			closeEndpoints(sock, ctl, fws)
+			return nil, refuse(err.Error())
+		}
+	}
 	if _, err := io.WriteString(conn, "ready\n"); err != nil {
 		closeEndpoints(sock, ctl, fws)
 		return nil, fmt.Errorf("the running gateway: %w", err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(HandoverTimeout))
 	line, err := bufio.NewReader(conn).ReadString('\n')
 	if strings.TrimSpace(line) != "commit" {
 		closeEndpoints(sock, ctl, fws)
