@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Builds cua-netgw, the Cua network gateway (see NOTICE), into <out-dir>.
+# Builds cua-netgw, Kiko Space's network gateway (from Cua's; see NOTICE),
+# into <out-dir>.
 #
-#   ./build.sh [out-dir]               # this OS; on macOS a
-#                                                   # universal binary, ad-hoc signed
+#   ./build.sh [out-dir]                    # this OS; on macOS a universal
+#                                           # binary, ad-hoc signed
 #   GOOS=windows GOARCH=amd64 ./build.sh <out-dir>
-#                                                   # cross-build (cua-netgw.exe)
+#                                           # cross-build (cua-netgw.exe)
 #   CUA_NETGW_SIGN_IDENTITY="Developer ID Application: ..." \
 #   CUA_NETGW_KEYCHAIN=<keychain> ./build.sh <out-dir>
-#                                                   # macOS release: hardened runtime, timestamp
+#                                           # macOS release: hardened runtime, timestamp
 #
-# CUA_NETGW_VERSION sets what `cua-netgw -version` prints. The runtime looks
-# for cua-netgw next to `cua`, next to cua-vz, in ~/.cua/bin, then on PATH
-# ($CUA_NETGW overrides).
+# CUA_NETGW_VERSION sets what `cua-netgw -version` prints. Kiko Space builds
+# it with scripts/build-netgw.sh and runs the copy inside its app.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:-$here/bin}"
