@@ -24,9 +24,9 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	"golang.org/x/sys/unix"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/fakekiko"
-	"github.com/trycua/cua/libs/cua/netgw/internal/fakevm"
+	"github.com/getkiko/netgw/internal/config"
+	"github.com/getkiko/netgw/internal/fakekiko"
+	"github.com/getkiko/netgw/internal/fakevm"
 )
 
 type handoverRig struct {

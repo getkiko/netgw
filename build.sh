@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Builds cua-netgw, the Cua network gateway (see NOTICE), into <out-dir>.
 #
-#   libs/cua/netgw/build.sh [out-dir]               # this OS; on macOS a
+#   ./build.sh [out-dir]               # this OS; on macOS a
 #                                                   # universal binary, ad-hoc signed
-#   GOOS=windows GOARCH=amd64 libs/cua/netgw/build.sh <out-dir>
+#   GOOS=windows GOARCH=amd64 ./build.sh <out-dir>
 #                                                   # cross-build (cua-netgw.exe)
 #   CUA_NETGW_SIGN_IDENTITY="Developer ID Application: ..." \
-#   CUA_NETGW_KEYCHAIN=<keychain> libs/cua/netgw/build.sh <out-dir>
+#   CUA_NETGW_KEYCHAIN=<keychain> ./build.sh <out-dir>
 #                                                   # macOS release: hardened runtime, timestamp
 #
 # CUA_NETGW_VERSION sets what `cua-netgw -version` prints. The runtime looks

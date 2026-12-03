@@ -64,7 +64,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/config"
+	"github.com/getkiko/netgw/internal/config"
 )
 
 // HandoverProtocol is the version of the exchange above.

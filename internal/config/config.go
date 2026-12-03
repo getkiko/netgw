@@ -12,7 +12,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
+	"github.com/getkiko/netgw/internal/policy"
 )
 
 // Config is one gateway: one virtual network for one VM.

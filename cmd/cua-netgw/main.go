@@ -36,8 +36,8 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	log "github.com/sirupsen/logrus"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/gateway"
+	"github.com/getkiko/netgw/internal/config"
+	"github.com/getkiko/netgw/internal/gateway"
 )
 
 // version is set at build time (-ldflags "-X main.version=...").

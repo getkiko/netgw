@@ -29,9 +29,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/fakekiko"
-	"github.com/trycua/cua/libs/cua/netgw/internal/fakevm"
+	"github.com/getkiko/netgw/internal/config"
+	"github.com/getkiko/netgw/internal/fakekiko"
+	"github.com/getkiko/netgw/internal/fakevm"
 )
 
 const (

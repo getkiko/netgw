@@ -26,8 +26,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/fakekiko"
-	"github.com/trycua/cua/libs/cua/netgw/internal/fakevm"
+	"github.com/getkiko/netgw/internal/fakekiko"
+	"github.com/getkiko/netgw/internal/fakevm"
 )
 
 func TestMain(m *testing.M) {

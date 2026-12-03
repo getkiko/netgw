@@ -41,7 +41,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
+	"github.com/getkiko/netgw/internal/policy"
 )
 
 // way is where a packet from the guest goes.

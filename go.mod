@@ -1,4 +1,4 @@
-module github.com/trycua/cua/libs/cua/netgw
+module github.com/getkiko/netgw
 
 go 1.26.0
 

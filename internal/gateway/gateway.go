@@ -4,7 +4,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License"); you may
 // not use this file except in compliance with the License. You may obtain a
 // copy of the License at http://www.apache.org/licenses/LICENSE-2.0 (also in
-// libs/cua/netgw/LICENSES/Apache-2.0-gvisor-tap-vsock.txt).
+// LICENSES/Apache-2.0-gvisor-tap-vsock.txt).
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
@@ -52,8 +52,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/config"
-	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
+	"github.com/getkiko/netgw/internal/config"
+	"github.com/getkiko/netgw/internal/policy"
 )
 
 // Gateway is one VM's network.

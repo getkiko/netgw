@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/config"
+	"github.com/getkiko/netgw/internal/config"
 )
 
 // Reconfigure puts the exit, the host ports and block_host_addrs of cfg in
