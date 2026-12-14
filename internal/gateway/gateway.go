@@ -83,6 +83,8 @@ type Gateway struct {
 	done      chan struct{}
 	// Reconfigure, one at a time.
 	reconf sync.Mutex
+	// The forwards of the server in force (forwards.go); reconf.
+	fw *forwards
 
 	// Version is the gateway's version (the control socket's "version").
 	Version string

@@ -23,6 +23,11 @@ import (
 //   - "mark": "ok <mark>", the mark of the exit and the floor's settings
 //     in force (Mark): how who wrote a new configuration and sent SIGHUP
 //     learns that it was taken.
+//   - "forwards": "ok <mark>", the mark of the forwards in force
+//     (ForwardsMark), the same after a SIGHUP; when some of them are not
+//     listening (their host port could not be listened on: another
+//     program has it), "ok <mark> failed <host address>,…", those in the
+//     configuration's order.
 //   - "version": "ok <version>", the gateway's version.
 //   - "exit": "ok <exit>", the exit in force (unix://<path>; it says no
 //     secret).
@@ -42,6 +47,14 @@ func (g *Gateway) probe(line string) string {
 		g.reconf.Lock()
 		defer g.reconf.Unlock()
 		return "ok " + Mark(g.cfg)
+	}
+	if line == "forwards" {
+		g.reconf.Lock()
+		defer g.reconf.Unlock()
+		if failed := g.fw.failed(); len(failed) > 0 {
+			return "ok " + ForwardsMark(g.cfg) + " failed " + strings.Join(failed, ",")
+		}
+		return "ok " + ForwardsMark(g.cfg)
 	}
 	arg, ok := strings.CutPrefix(line, "probe ")
 	if !ok {

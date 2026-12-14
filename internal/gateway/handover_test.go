@@ -35,6 +35,7 @@ type handoverRig struct {
 	cfg     config.Config
 	vm      *fakevm.VM
 	a       *Server
+	aGW     *Gateway
 	aEnded  chan Outcome
 	forward string
 	exit    *fakekiko.Kiko
@@ -69,6 +70,7 @@ func newHandoverRig(t *testing.T) *handoverRig {
 		Exit:         "unix://" + exit.Path,
 	}
 	gw := r.gateway("A", nil)
+	r.aGW = gw
 	conn, err := transport.ListenUnixgram(r.cfg.Listen.Vfkit)
 	if err != nil {
 		t.Fatal(err)
@@ -216,9 +218,6 @@ func TestNoHandoverToAnotherNetwork(t *testing.T) {
 		"mtu":           func(c *config.Config) { c.MTU = 1400 },
 		"static_leases": func(c *config.Config) { c.StaticLeases = map[string]string{"172.16.0.3": guestMAC} },
 		"gateway_mac":   func(c *config.Config) { c.GatewayMAC = "5a:94:ef:e4:0c:de" },
-		"forwards": func(c *config.Config) {
-			c.Forwards = []config.Forward{{Host: "127.0.0.1:" + strconv.Itoa(freePort(t)), Guest: guestIP + ":8080"}}
-		},
 	} {
 		_, err := r.gateway("B", edit).TakeOver(context.Background(), nil)
 		if err == nil || !strings.Contains(err.Error(), "the network differs ("+what+")") {
@@ -262,7 +261,7 @@ func fakeB(t *testing.T, r *handoverRig, then func(c *net.UnixConn, rd *bufio.Re
 		t.Fatalf("rights: %v", err)
 	}
 	fds, err := unix.ParseUnixRights(&msgs[0])
-	if err != nil || len(fds) != 3 {
+	if err != nil || len(fds) != r.fds() {
 		t.Fatalf("descriptors: %v %v", fds, err)
 	}
 	for _, fd := range fds {
@@ -393,4 +392,130 @@ func TestPauseOfAnEndedServer(t *testing.T) {
 		t.Fatal("the pause waits")
 	}
 	s.Wait(canceled())
+}
+
+// fds is how many descriptors A hands over: its sockets and the listeners
+// of the forwards it serves.
+func (r *handoverRig) fds() int {
+	served, _ := r.aGW.fw.served()
+	return 2 + len(served)
+}
+
+// reconfigureA gives A forwards.
+func (r *handoverRig) reconfigureA(fws ...config.Forward) {
+	r.t.Helper()
+	c := r.cfg
+	c.Forwards = fws
+	if _, err := r.aGW.Reconfigure(&c); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// A serves other forwards than its configuration started with, one of
+// them not listening; B's configuration has others again: B goes on with
+// the listeners A passes that it has, listens on its others, and closes
+// those it has not.
+func TestHandoverWithOtherForwards(t *testing.T) {
+	r := newHandoverRig(t)
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	busy, extra, added := held.Addr().String(), loopback(t), loopback(t)
+	r.reconfigureA(fw(r.forward, 8080), fw(busy, 8080), fw(extra, 8080))
+	if got := r.ask("forwards"); !strings.HasSuffix(got, " failed "+busy) {
+		t.Fatalf("forwards: %s", got)
+	}
+	ec, err := net.DialTimeout("tcp", extra, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, ec)
+	ec.Close()
+	// (a connection waiting in the forward's queue during the handover
+	// is B's)
+	b := r.gateway("B", func(c *config.Config) {
+		c.Forwards = []config.Forward{fw(added, 8080), fw(busy, 8080), fw(r.forward, 8080)}
+	})
+	took, err := b.TakeOver(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(took.Forwards) != 2 || took.Forwards[r.forward] == nil || took.Forwards[extra] == nil {
+		t.Fatalf("took over the forwards %v", took.Forwards)
+	}
+	srv, err := b.Start(took.Endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Wait(canceled()) })
+	if err := took.Serving(); err != nil {
+		t.Fatal(err)
+	}
+	if o := <-r.aEnded; o != HandedOver {
+		t.Fatalf("A ended: %v", o)
+	}
+	r.works("B")
+	c, err := net.DialTimeout("tcp", added, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c)
+	c.Close()
+	noForward(t, extra)
+	if got := r.ask("forwards"); got != "ok "+ForwardsMark(b.cfg)+" failed "+busy {
+		t.Fatalf("forwards: %s", got)
+	}
+}
+
+// A handover not taken, by a gateway with a forward that does not
+// listen: A serves again as it did, the forward that did not listen
+// still not listening (and tried again at the next SIGHUP).
+func TestAHandoverNotTakenKeepsTheForwards(t *testing.T) {
+	r := newHandoverRig(t)
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, extra := held.Addr().String(), loopback(t)
+	r.reconfigureA(fw(r.forward, 8080), fw(busy, 8080), fw(extra, 8080))
+	// a connection from before: it goes on, and closes with its forward
+	before, err := net.DialTimeout("tcp", extra, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer before.Close()
+	roundTrip(t, before)
+	fakeB(t, r, func(c *net.UnixConn, rd *bufio.Reader) {
+		fmt.Fprintln(c, "ready")
+		if line, _ := rd.ReadString('\n'); line != "commit\n" {
+			t.Fatalf("A said %q", line)
+		}
+	})
+	time.Sleep(200 * time.Millisecond)
+	r.running()
+	r.works("A")
+	ec, err := net.DialTimeout("tcp", extra, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, ec)
+	ec.Close()
+	if got := r.ask("forwards"); !strings.HasSuffix(got, " failed "+busy) {
+		t.Fatalf("forwards: %s", got)
+	}
+	roundTrip(t, before)
+	held.Close()
+	r.reconfigureA(fw(r.forward, 8080), fw(busy, 8080), fw(extra, 8080))
+	bc, err := net.DialTimeout("tcp", busy, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, bc)
+	bc.Close()
+	roundTrip(t, before)
+	r.reconfigureA(fw(r.forward, 8080), fw(busy, 8080))
+	closed(t, before)
+	noForward(t, extra)
 }

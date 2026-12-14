@@ -14,8 +14,8 @@ package gateway
 //
 //	B: handover 1
 //	A: <state JSON>\n with the descriptors, in one message
-//	   (vfkit socket, control listener, the forwards' in the
-//	   configuration's order); or "no <why>"
+//	   (vfkit socket, control listener, the listeners of the forwards
+//	   it serves, in the order the state lists them); or "no <why>"
 //	B: ready         (the state is its network's, the descriptors what
 //	                 they say), or "no <why>"
 //	A: commit        (it no longer reads the device's frames nor accepts)
@@ -85,7 +85,7 @@ type handoverState struct {
 }
 
 // identity is what the guest sees of a network: the gateway that takes
-// one over must have the same.
+// one over must have the same (Forwards aside).
 type identity struct {
 	Subnet       string            `json:"subnet"`
 	GatewayIP    string            `json:"gateway_ip"`
@@ -93,7 +93,12 @@ type identity struct {
 	HostIP       string            `json:"host_ip"`
 	MTU          int               `json:"mtu"`
 	StaticLeases map[string]string `json:"static_leases"`
-	Forwards     []config.Forward  `json:"forwards"`
+	// Forwards, in A's state, are the forwards A serves, in the order of
+	// their listeners' descriptors (a gateway before forwards changed
+	// while running sent all of its configuration's here). They may
+	// differ from B's: B goes on with the listeners of those it has, and
+	// listens on the others; differs leaves them out.
+	Forwards []config.Forward `json:"forwards"`
 }
 
 // identityOf is the identity of a checked configuration, its addresses
@@ -108,12 +113,6 @@ func identityOf(c *config.Config) identity {
 	mac := func(s string) string {
 		if m, err := net.ParseMAC(s); err == nil {
 			return m.String()
-		}
-		return s
-	}
-	addrPort := func(s string) string {
-		if a, err := netip.ParseAddrPort(s); err == nil {
-			return a.String()
 		}
 		return s
 	}
@@ -132,9 +131,6 @@ func identityOf(c *config.Config) identity {
 	for ip, m := range c.StaticLeases {
 		id.StaticLeases[addr(ip)] = mac(m)
 	}
-	for _, f := range c.Forwards {
-		id.Forwards = append(id.Forwards, config.Forward{Host: addrPort(f.Host), Guest: addrPort(f.Guest)})
-	}
 	return id
 }
 
@@ -143,6 +139,9 @@ func (a identity) differs(b identity) string {
 	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
 	var out []string
 	for i := 0; i < va.NumField(); i++ {
+		if va.Type().Field(i).Name == "Forwards" {
+			continue
+		}
 		if !reflect.DeepEqual(va.Field(i).Interface(), vb.Field(i).Interface()) {
 			name, _, _ := strings.Cut(va.Type().Field(i).Tag.Get("json"), ",")
 			out = append(out, name)
@@ -192,19 +191,21 @@ func (s *Server) handOver(c net.Conn, r *bufio.Reader, arg string) {
 		return
 	}
 	// copies first: what A sends and, should B not take it, serves again
-	fds, err := s.dupEndpoints()
+	fds, served, err := s.dupEndpoints()
 	if err != nil {
 		refuse(err.Error())
 		return
 	}
 	files := filesOf(fds)
 	defer closeFiles(files)
+	network := identityOf(s.g.cfg)
+	network.Forwards = served
 	state, err := json.Marshal(handoverState{
 		Protocol: HandoverProtocol,
 		Peer:     vf.peer.Name,
 		PID:      os.Getpid(),
 		Version:  s.g.Version,
-		Network:  identityOf(s.g.cfg),
+		Network:  network,
 	})
 	if err != nil {
 		refuse(err.Error())
@@ -240,7 +241,7 @@ func (s *Server) handOver(c net.Conn, r *bufio.Reader, arg string) {
 			line = err.Error()
 		}
 		log.Warnf("handover: the new gateway did not take over: %s; this one goes on", line)
-		s.resume(files)
+		s.resume(files, served)
 		return
 	}
 	log.Infof("handed over: the new gateway serves this VM's network")
@@ -252,9 +253,11 @@ func (s *Server) handOver(c net.Conn, r *bufio.Reader, arg string) {
 }
 
 // dupEndpoints copies the descriptors of the endpoints: the vfkit socket,
-// the control listener, the forwards' listeners in the configuration's
-// order. They do not pass to a process this one starts.
-func (s *Server) dupEndpoints() ([]int, error) {
+// the control listener, the listeners of the forwards served (served
+// says which, in that order; one not listening has none). They do not
+// pass to a process this one starts. g.reconf is held.
+func (s *Server) dupEndpoints() ([]int, []config.Forward, error) {
+	served, lns := s.g.fw.served()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var fds []int
@@ -274,22 +277,20 @@ func (s *Server) dupEndpoints() ([]int, error) {
 	if err == nil {
 		err = add("the control socket", s.control)
 	}
-	for _, f := range s.g.cfg.Forwards {
+	for i, ln := range lns {
 		if err != nil {
 			break
 		}
-		ln := s.fw.listener(f.Host)
-		if ln == nil {
-			err = fmt.Errorf("forward %s: not listening", f.Host)
-			break
-		}
-		err = add("forward "+f.Host, ln)
+		err = add("forward "+served[i].Host, ln)
 	}
 	if err != nil {
 		closeFDs(fds)
-		return nil, err
+		return nil, nil, err
 	}
-	return fds, nil
+	if served == nil {
+		served = []config.Forward{}
+	}
+	return fds, served, nil
 }
 
 func dup(c syscall.Conn) (int, error) {
@@ -317,9 +318,11 @@ func closeFDs(fds []int) {
 // in the listeners' queues). The socket files stay.
 func (s *Server) pauseAll() error {
 	p := &pause{stopped: make(chan struct{}), next: make(chan bool, 1)}
+	// (g.reconf is held: handOver's)
+	fw := s.g.fw
 	s.mu.Lock()
 	s.paused = p
-	sock, ctl, fw := s.sock, s.control, s.fw
+	sock, ctl := s.sock, s.control
 	s.mu.Unlock()
 	log.Infof("handing over: the VM's frames and the connections to the host ports wait for the new gateway")
 	if ul, ok := ctl.(*net.UnixListener); ok {
@@ -342,26 +345,31 @@ func (s *Server) pauseAll() error {
 	}
 }
 
-// resume serves the endpoints again, from the copies (dupEndpoints'),
-// once paused: the switch forgot the device when it stopped reading, and
-// learns it again from its next frame, which the neighbors' table being
-// emptied asks for (an ARP request goes to every device).
-func (s *Server) resume(files []*os.File) {
+// resume serves the endpoints again, from the copies (dupEndpoints', of
+// the forwards served), once paused: the switch forgot the device when it
+// stopped reading, and learns it again from its next frame, which the
+// neighbors' table being emptied asks for (an ARP request goes to every
+// device). g.reconf is held (handOver's).
+func (s *Server) resume(files []*os.File, served []config.Forward) {
 	if s.ended() {
 		s.endPaused(VMGone)
 		return
 	}
-	sock, ctl, inherited, err := endpointsOf(s.g.cfg, files)
-	if err != nil {
-		log.Errorf("this gateway cannot serve again: %v", err)
-		s.endPaused(VMGone)
-		return
+	sock, ctl, inherited, err := endpointsOf(s.g.cfg, served, files)
+	if err == nil {
+		var list []config.Published
+		if list, err = config.ParseForwards(s.g.network.Subnet, s.g.cfg.Forwards); err == nil {
+			fw := s.g.newForwards(list, inherited)
+			// (the connections the server carried go on: they are
+			// these forwards' to close)
+			fw.adopt(s.g.fw)
+			s.g.fw = fw
+		} else {
+			closeEndpoints(sock, ctl, inherited)
+		}
 	}
-	fw, err := s.g.listenForwards(inherited)
 	if err != nil {
 		log.Errorf("this gateway cannot serve again: %v", err)
-		sock.Close()
-		ctl.Close()
 		s.endPaused(VMGone)
 		return
 	}
@@ -369,7 +377,7 @@ func (s *Server) resume(files []*os.File) {
 	s.mu.Lock()
 	p := s.paused
 	s.paused = nil
-	s.sock, s.control, s.fw = sock, ctl, fw
+	s.sock, s.control = sock, ctl
 	s.vf = &vfkitConn{UnixConn: sock, peer: s.vf.peer}
 	s.mu.Unlock()
 	go s.serveControl(ctl)
@@ -405,10 +413,15 @@ func closeFiles(files []*os.File) {
 }
 
 // endpointsOf makes the endpoints of descriptors in dupEndpoints' order,
-// checked against cfg (they hold copies: the files stay the caller's).
-func endpointsOf(cfg *config.Config, files []*os.File) (sock *net.UnixConn, ctl net.Listener, fws map[string]net.Listener, err error) {
-	if len(files) != 2+len(cfg.Forwards) {
-		return nil, nil, nil, fmt.Errorf("%d descriptors, not %d", len(files), 2+len(cfg.Forwards))
+// checked against cfg, the forwards' against served, the forwards whose
+// listeners they are (they hold copies: the files stay the caller's).
+// The forwards' are by host address (netip.AddrPort's String).
+func endpointsOf(cfg *config.Config, served []config.Forward, files []*os.File) (sock *net.UnixConn, ctl net.Listener, fws map[string]net.Listener, err error) {
+	if len(served) > config.MaxForwards {
+		return nil, nil, nil, fmt.Errorf("%d forwards, at most %d", len(served), config.MaxForwards)
+	}
+	if len(files) != 2+len(served) {
+		return nil, nil, nil, fmt.Errorf("%d descriptors, not %d", len(files), 2+len(served))
 	}
 	var made []io.Closer
 	defer func() {
@@ -437,17 +450,21 @@ func endpointsOf(cfg *config.Config, files []*os.File) (sock *net.UnixConn, ctl 
 		return nil, nil, nil, fmt.Errorf("the control socket is %v, not %s", ctl.Addr(), want)
 	}
 	fws = map[string]net.Listener{}
-	for i, f := range cfg.Forwards {
+	for i, f := range served {
 		ln, err := net.FileListener(files[2+i])
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("forward %s: %w", f.Host, err)
 		}
 		made = append(made, ln)
 		got, _ := netip.ParseAddrPort(ln.Addr().String())
-		if want, _ := netip.ParseAddrPort(f.Host); got != want {
+		want, err := netip.ParseAddrPort(f.Host)
+		if err != nil || got != want {
 			return nil, nil, nil, fmt.Errorf("forward %s: the listener is at %v", f.Host, ln.Addr())
 		}
-		fws[f.Host] = ln
+		if fws[want.String()] != nil {
+			return nil, nil, nil, fmt.Errorf("forward %s: listed twice", f.Host)
+		}
+		fws[want.String()] = ln
 	}
 	return sock, ctl, fws, nil
 }
@@ -515,7 +532,7 @@ func (g *Gateway) TakeOver(ctx context.Context, ready func() error) (*Takeover, 
 		return nil, fmt.Errorf("the running gateway: %w", err)
 	}
 	buf := make([]byte, 64<<10)
-	oob := make([]byte, unix.CmsgSpace(4*64))
+	oob := make([]byte, unix.CmsgSpace(4*(2+config.MaxForwards)))
 	n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
 	if err != nil {
 		return nil, fmt.Errorf("the running gateway: %w", err)
@@ -561,7 +578,7 @@ func (g *Gateway) TakeOver(ctx context.Context, ready func() error) (*Takeover, 
 	if st.Peer == "" {
 		return nil, refuse("no address of the VM's network device")
 	}
-	sock, ctl, fws, err := endpointsOf(g.cfg, files)
+	sock, ctl, fws, err := endpointsOf(g.cfg, st.Network.Forwards, files)
 	if err != nil {
 		return nil, refuse(err.Error())
 	}

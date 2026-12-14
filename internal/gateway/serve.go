@@ -17,6 +17,8 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	log "github.com/sirupsen/logrus"
+
+	"github.com/getkiko/netgw/internal/config"
 )
 
 // Endpoints are where a gateway is reached: listened on by a gateway that
@@ -30,8 +32,9 @@ type Endpoints struct {
 	Peer *net.UnixAddr
 	// Control is the control socket's listener (nil: none).
 	Control net.Listener
-	// Forwards are the forwards' listeners taken over, by host address as
-	// the configuration says it; the others are listened on.
+	// Forwards are the forwards' listeners taken over, by host address
+	// (netip.AddrPort's String); the others are listened on, and those the
+	// configuration has not are closed.
 	Forwards map[string]net.Listener
 }
 
@@ -62,7 +65,6 @@ type Server struct {
 	sock    *net.UnixConn
 	vf      *vfkitConn
 	control net.Listener
-	fw      *forwards
 	// paused is set while the device's frames are not read (a handover)
 	paused *pause
 
@@ -83,15 +85,21 @@ type pause struct {
 }
 
 // Start serves g on ep: the forwards listen (or go on with the listeners
-// of ep), the control socket answers, the device's frames are read, and
-// the gateway connects to the exit.
+// of ep; one that cannot listen is logged, and said by "forwards"), the
+// control socket answers, the device's frames are read, and the gateway
+// connects to the exit.
 func (g *Gateway) Start(ep Endpoints) (*Server, error) {
-	fw, err := g.listenForwards(ep.Forwards)
+	g.reconf.Lock()
+	list, err := config.ParseForwards(g.network.Subnet, g.cfg.Forwards)
+	if err == nil {
+		g.fw = g.newForwards(list, ep.Forwards)
+	}
+	g.reconf.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{g: g, ctx: ctx, cancel: cancel, sock: ep.Vfkit, control: ep.Control, fw: fw, finished: make(chan struct{})}
+	s := &Server{g: g, ctx: ctx, cancel: cancel, sock: ep.Vfkit, control: ep.Control, finished: make(chan struct{})}
 	if ep.Vfkit != nil && ep.Peer != nil {
 		s.vf = &vfkitConn{UnixConn: ep.Vfkit, peer: ep.Peer}
 	}
@@ -123,6 +131,9 @@ func (s *Server) Wait(ctx context.Context) Outcome {
 	s.cancel()
 	s.g.kiko.halt()
 	if s.outcome != HandedOver {
+		s.g.reconf.Lock()
+		s.g.fw.close()
+		s.g.reconf.Unlock()
 		s.mu.Lock()
 		if s.sock != nil {
 			s.sock.Close()
@@ -130,7 +141,6 @@ func (s *Server) Wait(ctx context.Context) Outcome {
 		if s.control != nil {
 			s.control.Close()
 		}
-		s.fw.close()
 		s.mu.Unlock()
 	}
 	return s.outcome

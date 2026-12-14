@@ -41,7 +41,9 @@ type Config struct {
 	// Forwards publish guest ports on the host: connections to Host (an
 	// address and port on the host's loopback) are carried to Guest (an
 	// address in Subnet and a port). They are host-initiated, so the rules
-	// do not apply to them.
+	// do not apply to them. SIGHUP reads them again (gateway.Reconfigure):
+	// the added ones listen, the removed ones close; a host port that
+	// cannot be listened on leaves the others as they are.
 	Forwards []Forward `json:"forwards,omitempty"`
 	// Control, when set (unix://<path> or tcp://127.0.0.1:<port>), answers
 	// requests such as "probe <guest address>:<port>" (gateway/control.go)
@@ -79,6 +81,45 @@ type Config struct {
 type Forward struct {
 	Host  string `json:"host"`
 	Guest string `json:"guest"`
+}
+
+// MaxForwards is the most forwards a configuration has (their listeners
+// pass in one message at a handover).
+const MaxForwards = 64
+
+// Published is a forward read: where the host connects (on its loopback)
+// and where that goes in the guest's network.
+type Published struct {
+	Host, Guest netip.AddrPort
+}
+
+// ParseForwards reads forwards for the network subnet: each host address
+// once, on the host's loopback, each guest address in subnet, at most
+// MaxForwards.
+func ParseForwards(subnet netip.Prefix, fs []Forward) ([]Published, error) {
+	if len(fs) > MaxForwards {
+		return nil, fmt.Errorf("forwards: %d, at most %d", len(fs), MaxForwards)
+	}
+	out := make([]Published, 0, len(fs))
+	for _, f := range fs {
+		h, err := netip.ParseAddrPort(f.Host)
+		if err != nil || !h.Addr().IsLoopback() || h.Port() == 0 {
+			return nil, fmt.Errorf("forward %q: an address and port on the host's loopback", f.Host)
+		}
+		h = netip.AddrPortFrom(h.Addr().Unmap(), h.Port())
+		g, err := netip.ParseAddrPort(f.Guest)
+		if err != nil || !subnet.Contains(g.Addr().Unmap()) || g.Port() == 0 {
+			return nil, fmt.Errorf("forward to %q: an address in %s and a port", f.Guest, subnet)
+		}
+		g = netip.AddrPortFrom(g.Addr().Unmap(), g.Port())
+		for _, o := range out {
+			if o.Host == h {
+				return nil, fmt.Errorf("forward %q: listed twice", f.Host)
+			}
+		}
+		out = append(out, Published{Host: h, Guest: g})
+	}
+	return out, nil
 }
 
 // Listen names the endpoint a VM's network device connects to.
@@ -163,15 +204,8 @@ func (c *Config) Check() error {
 			return fmt.Errorf("static lease %q: %w", ip, err)
 		}
 	}
-	for _, f := range c.Forwards {
-		h, err := netip.ParseAddrPort(f.Host)
-		if err != nil || !h.Addr().IsLoopback() {
-			return fmt.Errorf("forward %q: an address and port on the host's loopback", f.Host)
-		}
-		g, err := netip.ParseAddrPort(f.Guest)
-		if err != nil || !sub.Contains(g.Addr()) {
-			return fmt.Errorf("forward to %q: an address in %s and a port", f.Guest, c.Subnet)
-		}
+	if _, err := ParseForwards(sub, c.Forwards); err != nil {
+		return err
 	}
 	if c.MTU == 0 {
 		c.MTU = 1500

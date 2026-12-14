@@ -855,3 +855,213 @@ func TestTheWayTrims(t *testing.T) {
 		t.Fatalf("a packet shorter than it says: %d", w)
 	}
 }
+
+// guestSays has the guest listen on port and, on each connection, say
+// "<port>\n" and then echo.
+func (h *harness) guestSays(port uint16) {
+	h.t.Helper()
+	gl, err := gonet.ListenTCP(h.guest, tcpip.FullAddress{NIC: 1, Port: port}, ipv4.ProtocolNumber)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { gl.Close() })
+	go func() {
+		for {
+			c, err := gl.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.WriteString(c, itoa(port)+"\n")
+				_, _ = io.Copy(c, c)
+				c.Close()
+			}()
+		}
+	}()
+}
+
+// via connects to the forward at host and checks that guest port says
+// itself, then echoes.
+func via(t *testing.T, host string, port uint16) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", host, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	r := bufio.NewReader(c)
+	if line, err := r.ReadString('\n'); err != nil || line != itoa(port)+"\n" {
+		t.Fatalf("%s: %q %v, not guest port %d", host, line, err, port)
+	}
+	if _, err := c.Write([]byte("ping\n")); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := r.ReadString('\n'); err != nil || line != "ping\n" {
+		t.Fatalf("%s: echo %q %v", host, line, err)
+	}
+	return c
+}
+
+func loopback(t *testing.T) string {
+	return "127.0.0.1:" + strconv.Itoa(freePort(t))
+}
+
+func fw(host string, port uint16) config.Forward {
+	return config.Forward{Host: host, Guest: guestIP + ":" + itoa(port)}
+}
+
+// noForward: nothing listens at host any more.
+func noForward(t *testing.T, host string) {
+	t.Helper()
+	if c, err := net.DialTimeout("tcp", host, time.Second); err == nil {
+		c.Close()
+		t.Fatalf("%s still listens", host)
+	}
+}
+
+// The forwards are changed under a running gateway: an added one listens,
+// a removed one closes with its connections, an unchanged one and its
+// connections stay, one whose guest port changed goes there.
+func TestTheForwardsAreChangedWhileRunning(t *testing.T) {
+	a, b := loopback(t), loopback(t)
+	h := newHarness(t, func(c *config.Config) { c.Forwards = []config.Forward{fw(a, 8080)} })
+	h.guestSays(8080)
+	h.guestSays(8081)
+	srv, err := h.gw.Start(Endpoints{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Wait(canceled()) })
+	ca := via(t, a, 8080)
+	before := ForwardsMark(h.cfg)
+	if got := h.gw.probe("forwards"); got != "ok "+before {
+		t.Fatalf("forwards: %s", got)
+	}
+	mark := h.gw.probe("mark")
+	if h.reconfigure(func(*config.Config) {}) {
+		t.Fatal("the same forwards counted as a change")
+	}
+	add := func(c *config.Config) { c.Forwards = []config.Forward{fw(a, 8080), fw(b, 8081)} }
+	if !h.reconfigure(add) {
+		t.Fatal("an added forward did not count as a change")
+	}
+	via(t, b, 8081)
+	roundTrip(t, ca) // untouched
+	want := config.Config{}
+	add(&want)
+	if got := h.gw.probe("forwards"); got != "ok "+ForwardsMark(&want) || ForwardsMark(&want) == before {
+		t.Fatalf("forwards: %s", got)
+	}
+	if got := h.gw.probe("mark"); got != mark {
+		t.Fatalf("the floor's mark changed with the forwards: %s, not %s", got, mark)
+	}
+	// b to another guest port: its connections close, new ones go there
+	cb := via(t, b, 8081)
+	if !h.reconfigure(func(c *config.Config) { c.Forwards = []config.Forward{fw(a, 8080), fw(b, 8080)} }) {
+		t.Fatal("another guest port did not count as a change")
+	}
+	closed(t, cb)
+	via(t, b, 8080)
+	roundTrip(t, ca)
+	// a removed: it closes, and so do its connections
+	if !h.reconfigure(func(c *config.Config) { c.Forwards = []config.Forward{fw(b, 8080)} }) {
+		t.Fatal("a removed forward did not count as a change")
+	}
+	closed(t, ca)
+	noForward(t, a)
+	via(t, b, 8080)
+	// added again
+	h.reconfigure(func(c *config.Config) { c.Forwards = []config.Forward{fw(b, 8080), fw(a, 8081)} })
+	via(t, a, 8081)
+	// a configuration that is not one changes nothing
+	if _, err := h.gw.Reconfigure(&config.Config{Exit: h.cfg.Exit, Forwards: []config.Forward{fw(a, 80), fw(a, 81)}}); err == nil {
+		t.Fatal("a host address twice was taken")
+	}
+	if _, err := h.gw.Reconfigure(&config.Config{Exit: h.cfg.Exit, Forwards: []config.Forward{{Host: "10.0.0.1:80", Guest: guestIP + ":80"}}}); err == nil {
+		t.Fatal("a forward off the loopback was taken")
+	}
+	via(t, a, 8081)
+	via(t, b, 8080)
+}
+
+// A forward whose host port another program has does not listen; the
+// others serve, "forwards" says it, and a reconfiguration once the port
+// is free listens on it.
+func TestABusyForwardLeavesTheOthers(t *testing.T) {
+	a := loopback(t)
+	// another program's: at the loopback, and at every address (which
+	// macOS lets a loopback listener in beside)
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := held.Addr().String()
+	wild, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wild.Close()
+	busyWild := "127.0.0.1:" + strconv.Itoa(wild.Addr().(*net.TCPAddr).Port)
+	h := newHarness(t, func(c *config.Config) { c.Forwards = []config.Forward{fw(busy, 8080), fw(a, 8080)} })
+	h.guestSays(8080)
+	srv, err := h.gw.Start(Endpoints{})
+	if err != nil {
+		t.Fatalf("a busy forward failed the start: %v", err)
+	}
+	t.Cleanup(func() { srv.Wait(canceled()) })
+	via(t, a, 8080)
+	if got := h.gw.probe("forwards"); got != "ok "+ForwardsMark(h.cfg)+" failed "+busy {
+		t.Fatalf("forwards: %s", got)
+	}
+	three := []config.Forward{fw(busy, 8080), fw(a, 8080), fw(busyWild, 8080)}
+	h.reconfigure(func(c *config.Config) { c.Forwards = three })
+	want := config.Config{Forwards: three}
+	if got := h.gw.probe("forwards"); got != "ok "+ForwardsMark(&want)+" failed "+busy+","+busyWild {
+		t.Fatalf("forwards: %s", got)
+	}
+	via(t, a, 8080)
+	held.Close()
+	if !h.reconfigure(func(c *config.Config) { c.Forwards = three }) {
+		t.Fatal("a forward that listens now did not count as a change")
+	}
+	via(t, busy, 8080)
+	if got := h.gw.probe("forwards"); got != "ok "+ForwardsMark(&want)+" failed "+busyWild {
+		t.Fatalf("forwards: %s", got)
+	}
+}
+
+// A server that ended does not listen again on a reconfiguration.
+func TestNoForwardsAfterTheEnd(t *testing.T) {
+	a, b := loopback(t), loopback(t)
+	h := newHarness(t, func(c *config.Config) { c.Forwards = []config.Forward{fw(a, 8080)} })
+	srv, err := h.gw.Start(Endpoints{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Wait(canceled())
+	noForward(t, a)
+	h.reconfigure(func(c *config.Config) { c.Forwards = []config.Forward{fw(a, 8080), fw(b, 8080)} })
+	noForward(t, a)
+	noForward(t, b)
+}
+
+// ForwardsMark: Kiko Space computes the same (its TestForwards), its
+// addresses written one way.
+func TestForwardsMark(t *testing.T) {
+	c := &config.Config{Forwards: []config.Forward{
+		{Host: "127.0.0.1:20001", Guest: "172.16.0.2:9100"},
+		{Host: "127.0.0.1:20002", Guest: "172.16.0.2:22"},
+		{Host: "127.0.0.1:8080", Guest: "172.16.0.2:80"},
+	}}
+	if got := ForwardsMark(c); got != "4983b01a3221d776" {
+		t.Fatalf("forwards mark %s", got)
+	}
+	c.Forwards[2].Host = "[::ffff:127.0.0.1]:8080"
+	if got := ForwardsMark(c); got != "4983b01a3221d776" {
+		t.Fatalf("forwards mark of another spelling %s", got)
+	}
+	if ForwardsMark(&config.Config{}) == ForwardsMark(c) {
+		t.Fatal("no forwards, the same mark")
+	}
+}

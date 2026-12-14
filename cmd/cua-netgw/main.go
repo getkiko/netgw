@@ -9,7 +9,7 @@
 //	cua-netgw -takeover -config gateway.json
 //
 // The configuration is written by Kiko Space (internal/netgw). SIGHUP reads
-// it again for its exit, host ports and block_host_addrs
+// it again for its exit, host ports, block_host_addrs and forwards
 // (gateway.Reconfigure); the rest of it counts at the start only.
 //
 // -takeover takes the sockets of the gateway that runs with this
@@ -185,12 +185,17 @@ func run() error {
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
 		for range hup {
-			if c, err := config.Load(*cfgPath); err != nil {
-				log.Errorf("configuration not reloaded (the exit and the host ports stay as they are): %v", err)
-			} else if changed, err := gw.Reconfigure(c); err != nil {
-				log.Errorf("configuration not reloaded (the exit and the host ports stay as they are): %v", err)
+			// (read once a handover in progress is over: Reload)
+			var c *config.Config
+			changed, err := gw.Reload(func() (*config.Config, error) {
+				var err error
+				c, err = config.Load(*cfgPath)
+				return c, err
+			})
+			if err != nil {
+				log.Errorf("configuration not reloaded (the exit, the host ports and the forwards stay as they are): %v", err)
 			} else if changed {
-				log.Infof("reloaded: exit %s, %d host ports", gw.Exit(), len(c.HostPorts))
+				log.Infof("reloaded: exit %s, %d host ports, %d forwards", gw.Exit(), len(c.HostPorts), len(c.Forwards))
 			}
 		}
 	}()
